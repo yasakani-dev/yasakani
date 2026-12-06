@@ -262,6 +262,16 @@ YSKN_Q4_API int32_t         yskn_q4_prefill_multimodal(yskn_q4_engine* e,
                                                        int32_t n_videos,
                                                        int32_t* out_next_tok);
 
+/* Configure LoopCD-Hidden on a loaded Qwen4 engine (omega in [-1, 1], think_only/ref_first -1 keeps current). */
+YSKN_Q4_API int32_t         yskn_q4_set_loop_cd(yskn_q4_engine* e,
+                                                float omega,
+                                                int32_t think_only,
+                                                int32_t ref_first);
+YSKN_Q4_API int32_t         yskn_q4_loop_passes(const yskn_q4_engine* e);
+YSKN_Q4_API float           yskn_q4_loop_omega(const yskn_q4_engine* e);
+YSKN_Q4_API int32_t         yskn_q4_loop_think_only(const yskn_q4_engine* e);
+YSKN_Q4_API int32_t         yskn_q4_loop_ref_first(const yskn_q4_engine* e);
+
 #ifdef __cplusplus
 }
 #endif

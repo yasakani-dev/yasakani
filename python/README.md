@@ -811,7 +811,16 @@ The published folder ([yasakani-dev/Gemma-4-31B-YASAKANI-3bit](https://huggingfa
 * **Browser quickstart**: Pick **Loop: Standard (T=1) / Deep (T=2) / Max (T=3)** right in the Chat tab or on the Model tab (or launch `START.cmd --loop 2|3`). On first use `quickstart.py` downloads, SHA-256 verifies, and caches the adapter automatically.
 * **CLI (`serve`, `chat`, `bench`)**: Pass `--loop 2` or `--loop 3` (defaults to `1`, off). Because the Python package stays strictly offline, place the adapter at `<model-dir>/loop_adapter/ckpt_200.safetensors`, pass `--loop-adapter PATH` (or `YASAKANI_LOOP_ADAPTER`), or let `START.cmd` download it once into its local folder.
 * **LoopCD-Hidden options**: `--loop-omega FLOAT` defaults to `0.0` at `T=2` and `0.15` at `T=3`, applied only inside `<think>...</think>` by default (`--loop-all-tokens` applies it to all tokens).
-* **Limits**: Qwen3.8-27B only (refused on Inkling-2 Mini, Gemma 4 31B, and `selfcheck`); incompatible with `--parallel 2+` (automatically falls back to single-request serving).
+* **Limits**: Qwen3.8-27B only (refused on Inkling-2 Mini, Gemma 4 31B, and `selfcheck`; Qwen4-35B-A3B has its own recurrence adapter documented below). Incompatible with `--parallel 2+` (automatically falls back to single-request serving).
+
+<a name="looped-qwen4-35b-a3b"></a>
+
+## Looped Qwen4-35B-A3B
+
+`yskn_qwen4` (`libyskn_qwen4.so` / `yskn_qwen4.dll`) supports recurrent core-layer passes over layers `12..28` (`12` GDN + `4` QSA layers at `15/19/23/27`) using local [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) adapter bundles (`loop_adapter_mlx.safetensors` + `loop_adapter_mlx.json`).
+
+* **CLI (`serve`, `chat`, `bench`)**: Pass `--loop-adapter PATH` (file or folder; `num_passes` is inferred from `loop_adapter_mlx.json` or overridden with `--loop 2|3`). Pass `--loop 1` to keep the stock `T=1` output unchanged.
+* **LoopCD-Hidden options**: `--loop-omega W` defaults to `0.0` (or `loop_cd_omega` from the adapter JSON), `--loop-ref first|prev` selects the LoopCD reference pass (default: adapter JSON or `first`), and `--loop-all-tokens` / `--loop-think-only` control token masking (default for Qwen4 is all tokens; use `--loop-think-only` to restrict to `<think>...</think>`).
 
 ## Use it from Python
 

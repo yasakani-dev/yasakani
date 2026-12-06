@@ -499,6 +499,7 @@ class HybridSpecController {
 #include "q4_lnord_dense.cuh"
 #include "q4_dflash2.hpp"
 #include "q4_vision.hpp"
+#include "q4_loop.hpp"
 #include <atomic>
 #include <cuda_runtime.h>
 #include <map>
@@ -580,6 +581,7 @@ class EngineQwen4 {
 
   void load_dflash2(const std::string& yskn_path);
   void set_dflash_tap_mode(int mode) { destroy_graph(); dflash_tap_mode_ = mode; }
+  void set_loop_cd(float omega, int think_only = -1, int ref_first = -1);
 
   // On-demand Vision Tower (0 GiB VRAM in text-only mode!) + 3D MRoPE Multimodal Prefill
   void load_vision(const std::string& yskn_path);
@@ -624,14 +626,66 @@ class EngineQwen4 {
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
   bool is_lnord() const { return has_lnord_; }
+  int loop_passes() const { return loop_.passes; }
+  float loop_omega() const { return loop_.omega; }
+  int loop_think_only() const { return loop_.think_only; }
+  int loop_ref_first() const { return loop_.ref_first ? 1 : 0; }
   int ple_mode() const { return ple_is_mmap_ ? 3 : (ple_meta_.is_ple4 ? 2 : 1); }  // 1=FP8 pinned, 2=Q4 pinned, 3=mmap
-  int64_t kv_bytes_per_tok() const { return use_rotg4_ ? 5760LL : 21120LL; }
+  int64_t kv_bytes_per_tok() const {
+    const int64_t base = use_rotg4_ ? 5760LL : 21120LL;
+    if (!loop_.active()) return base;
+    const int64_t per_qsa = use_rotg4_ ? 576LL : 2112LL;
+    return base + int64_t(loop_.passes - 1) * int64_t(loop_.n_core_qsa) * per_qsa;
+  }
   size_t vram_bytes() const {
-    return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes();
+    return vram_alloc_ + loop_.vram_bytes +
+           (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes();
   }
   size_t host_ple_bytes() const { return host_ple_bytes_; }
 
  private:
+  struct LayerExecCtx {
+    int T = 0;
+    int pmask = 0;
+    bool sparse_now = false;
+    int max_groups_cap = 0;
+    bool verify_m8 = false;
+    bool use_pdl_hc = false;
+    bool use_pdl_lin = false;
+    bool pf_prof = false;
+    const int32_t* d_mrope_pos3 = nullptr;
+    __half* hn_h_dst = nullptr;
+    int32_t* hn_qx_dst = nullptr;
+    float* hn_xsc_dst = nullptr;
+    // Recurrent caches for this layer/pass
+    float* gdn_conv_st = nullptr;
+    float* gdn_S = nullptr;
+    const uint16_t* k_bf16 = nullptr;
+    const uint16_t* v_bf16 = nullptr;
+    uint16_t* k_bf16_mut = nullptr;
+    uint16_t* v_bf16_mut = nullptr;
+    Q4RotG4Layer rotg4{};
+    uint8_t* idx_kp_fp8 = nullptr;
+    float* idx_kp_sc = nullptr;
+    float* idx_tail_k = nullptr;
+    int32_t* idx_tail_pos0 = nullptr;
+    int32_t* idx_tail_len = nullptr;
+    // Verify snap pointers (when verify_m8)
+    float* ver_gdn_qkvz8 = nullptr;
+    float* ver_gdn_q8 = nullptr;
+    float* ver_gdn_k8 = nullptr;
+    float* ver_gdn_v8 = nullptr;
+    float* ver_gdn_b8 = nullptr;
+    float* ver_gdn_g8 = nullptr;
+    int qsa_ver_slot = -1;
+    // Transition control
+    bool override_next_norm = false;
+    const float* next_norm_override = nullptr;
+    bool capture_taps = true;
+    bool emit_exit_checks = true;
+  };
+  void run_layer(int i, const LayerExecCtx& ctx, std::vector<LayerChecksum>* out_chk);
+  void emit_layer_checksum(int i, int T, std::vector<LayerChecksum>* out_chk);
   void* alloc_gpu(size_t bytes);
   float* upload_f32(const Yqk4Container& c, const std::string& name);
   const int8_t* get_lnord_sign(int n, int offset);
@@ -658,7 +712,7 @@ class EngineQwen4 {
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
   int num_sms_ = 128;
-  int n_gdn_ = 0, n_qsa_ = 0, ple_layer_idx_ = -1;
+  int n_gdn_ = 0, n_qsa_ = 0, ple_layer_idx_ = -1, total_qsa_metas_ = 0;
   float eps_ = 1e-6f, rope_theta_ = 1e7f;
   bool use_rotg4_ = true;
   bool hc_is_q8_ = false;
@@ -703,6 +757,8 @@ class EngineQwen4 {
   float* final_hc_norm_ = nullptr;
   Q4Weight final_hc_down_, final_hc_up_;
   std::vector<Q4LayerWeights> layers_;
+  std::vector<bool> layer_is_qsa_;
+  Q4LoopState loop_;
   float* d_gdn_S_pool_ = nullptr;     // Contiguous [30, 32, 128, 128] FP32 (60 MiB)
   float* d_gdn_conv_pool_ = nullptr;  // Contiguous [30, 8192, 3] FP32 (2.81 MiB)
 

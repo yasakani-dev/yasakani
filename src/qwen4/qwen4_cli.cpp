@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -27,6 +28,13 @@ int main(int argc, char** argv) {
   bool do_tap_scan = false;
   int bench_steps = 0;
   int bench_prompt = 64;
+  auto set_loop_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+  };
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -45,9 +53,16 @@ int main(int argc, char** argv) {
     else if (a == "--verify-ref" && i + 1 < argc) ref_json = argv[++i];
     else if (a == "--bench" && i + 1 < argc) bench_steps = std::stoi(argv[++i]);
     else if (a == "--bench-prompt" && i + 1 < argc) bench_prompt = std::stoi(argv[++i]);
+    else if (a == "--loop" && i + 1 < argc) set_loop_env("YSKN_Q4_LOOP_PASSES", argv[++i]);
+    else if (a == "--loop-adapter" && i + 1 < argc) set_loop_env("YSKN_Q4_LOOP_ADAPTER", argv[++i]);
+    else if (a == "--loop-omega" && i + 1 < argc) set_loop_env("YSKN_Q4_LOOP_OMEGA", argv[++i]);
+    else if (a == "--loop-ref" && i + 1 < argc) set_loop_env("YSKN_Q4_LOOP_REF", argv[++i]);
+    else if (a == "--loop-think-only") set_loop_env("YSKN_Q4_LOOP_THINK_ONLY", "1");
+    else if (a == "--loop-all-tokens") set_loop_env("YSKN_Q4_LOOP_THINK_ONLY", "0");
+    else if (a == "--loop-zero") set_loop_env("YSKN_Q4_LOOP_ZERO", "1");
   }
   if (model_path.empty() || ple_path.empty()) {
-    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
+    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--loop T] [--loop-adapter PATH] [--loop-omega W] [--loop-ref first|prev] [--loop-think-only|--loop-all-tokens] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
     return 2;
   }
 

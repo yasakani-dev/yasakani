@@ -275,6 +275,14 @@ VISION_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     ),
 }
 
+LOOP_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_set_loop_cd": ([P, F32, I32, I32], I32),
+    "yskn_q4_loop_passes": ([P], I32),
+    "yskn_q4_loop_omega": ([P], F32),
+    "yskn_q4_loop_think_only": ([P], I32),
+    "yskn_q4_loop_ref_first": ([P], I32),
+}
+
 OPTIONAL_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_position": ([P], I32),
     "yskn_q4_vocab_size": ([P], I32),
@@ -430,7 +438,7 @@ class Qwen4NativeLib:
         if missing:
             raise Qwen4Error("Qwen4 library is missing required C ABI exports: " + ", ".join(missing))
 
-        for name, (argtypes, restype) in OPTIONAL_SIGNATURES.items():
+        for name, (argtypes, restype) in {**OPTIONAL_SIGNATURES, **LOOP_SIGNATURES}.items():
             f = getattr(self.dll, name, None)
             if f is None:
                 continue
@@ -460,6 +468,11 @@ class Qwen4NativeLib:
     @property
     def supports_vision(self) -> bool:
         return all(name in self.fn for name in VISION_SIGNATURES)
+
+    @property
+    def supports_loop(self) -> bool:
+        info = self.build_info().lower()
+        return ("loop=1" in info) or ("yskn_q4_set_loop_cd" in self.fn)
 
     def last_error(self) -> str:
         f = self.fn.get("yskn_q4_last_error")
@@ -500,6 +513,9 @@ def _u16_ptr(arr: np.ndarray) -> Any:
     return arr.ctypes.data_as(C.POINTER(C.c_uint16))
 
 
+_LOOP_ENV_LOCK = threading.Lock()
+
+
 class Qwen4Engine:
     """High-level thread-safe Python wrapper over ``yskn_q4_*`` C ABI.
 
@@ -523,6 +539,12 @@ class Qwen4Engine:
         draft_mode: int | str = DRAFT_NONE,
         use_graph: bool = True,
         flags: int = 0,
+        loop_passes: Optional[int] = None,
+        loop_adapter: Optional[str | os.PathLike[str]] = None,
+        loop_omega: Optional[float] = None,
+        loop_ref: Optional[str] = None,
+        loop_think_only: Optional[bool] = None,
+        loop_zero: Optional[bool] = None,
         dll: Optional[str | os.PathLike[str]] = None,
         lib: Optional[Qwen4NativeLib] = None,
     ):
@@ -560,7 +582,35 @@ class Qwen4Engine:
             draft_mode=int(draft_code),
             use_graph=1 if use_graph else 0,
         )
-        handle = self._f["yskn_q4_create"](C.byref(params))
+        loop_env_updates: Dict[str, str] = {}
+        if loop_passes is not None:
+            loop_env_updates["YSKN_Q4_LOOP_PASSES"] = str(int(loop_passes))
+        if loop_adapter is not None:
+            loop_env_updates["YSKN_Q4_LOOP_ADAPTER"] = str(loop_adapter)
+        if loop_omega is not None:
+            loop_env_updates["YSKN_Q4_LOOP_OMEGA"] = f"{float(loop_omega):.6g}"
+        if loop_ref is not None:
+            loop_env_updates["YSKN_Q4_LOOP_REF"] = str(loop_ref)
+        if loop_think_only is not None:
+            loop_env_updates["YSKN_Q4_LOOP_THINK_ONLY"] = "1" if loop_think_only else "0"
+        if loop_zero is not None:
+            loop_env_updates["YSKN_Q4_LOOP_ZERO"] = "1" if loop_zero else "0"
+
+        if loop_env_updates:
+            with _LOOP_ENV_LOCK:
+                prev_env = {k: os.environ.get(k) for k in loop_env_updates}
+                try:
+                    for k, v in loop_env_updates.items():
+                        os.environ[k] = v
+                    handle = self._f["yskn_q4_create"](C.byref(params))
+                finally:
+                    for k, old in prev_env.items():
+                        if old is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = old
+        else:
+            handle = self._f["yskn_q4_create"](C.byref(params))
         if not handle:
             msg = self.lib.last_error() or "yskn_q4_create returned NULL"
             raise Qwen4Error(f"failed to initialize Qwen4 engine: {msg}")
@@ -576,6 +626,13 @@ class Qwen4Engine:
             self.host_ple_bytes = 0
             self.fixed_state_bytes = FIXED_STATE_BYTES
             self.vocab_size = VOCAB_SIZE
+            self.loop_passes = int(self._f["yskn_q4_loop_passes"](self._handle)) if "yskn_q4_loop_passes" in self._f else int(loop_passes or 1)
+            self.loop_omega = float(self._f["yskn_q4_loop_omega"](self._handle)) if "yskn_q4_loop_omega" in self._f else float(loop_omega or 0.0)
+            self.loop_think_only = bool(self._f["yskn_q4_loop_think_only"](self._handle)) if "yskn_q4_loop_think_only" in self._f else bool(loop_think_only or False)
+            if "yskn_q4_loop_ref_first" in self._f:
+                self.loop_ref = "first" if int(self._f["yskn_q4_loop_ref_first"](self._handle)) else "prev"
+            else:
+                self.loop_ref = str(loop_ref or "prev")
 
             if "yskn_q4_vocab_size" in self._f:
                 v = int(self._f["yskn_q4_vocab_size"](self._handle))
@@ -649,6 +706,45 @@ class Qwen4Engine:
     @property
     def supports_vision(self) -> bool:
         return self.lib.supports_vision
+
+    @property
+    def supports_loop(self) -> bool:
+        return self.lib.supports_loop
+
+    def set_loop_cd(
+        self,
+        omega: float,
+        *,
+        think_only: Optional[bool] = None,
+        ref: Optional[str] = None,
+    ) -> None:
+        """Update LoopCD-Hidden parameters dynamically on a loaded engine."""
+        f = self._f.get("yskn_q4_set_loop_cd")
+        if f is None:
+            raise Qwen4Error("this yskn_qwen4 library does not support yskn_q4_set_loop_cd")
+        to_arg = -1 if think_only is None else (1 if think_only else 0)
+        if ref is None:
+            rf_arg = -1
+        else:
+            rlow = str(ref).strip().lower()
+            if rlow not in ("first", "prev"):
+                raise ValueError(f"loop ref must be 'first' or 'prev', got {ref!r}")
+            rf_arg = 1 if rlow == "first" else 0
+        with self._lock:
+            self._need_open()
+            self._check(int(f(self._handle, float(omega), int(to_arg), int(rf_arg))), "yskn_q4_set_loop_cd")
+            if "yskn_q4_loop_omega" in self._f:
+                self.loop_omega = float(self._f["yskn_q4_loop_omega"](self._handle))
+            else:
+                self.loop_omega = float(omega)
+            if "yskn_q4_loop_think_only" in self._f:
+                self.loop_think_only = bool(self._f["yskn_q4_loop_think_only"](self._handle))
+            elif think_only is not None:
+                self.loop_think_only = bool(think_only)
+            if "yskn_q4_loop_ref_first" in self._f:
+                self.loop_ref = "first" if int(self._f["yskn_q4_loop_ref_first"](self._handle)) else "prev"
+            elif ref is not None:
+                self.loop_ref = "first" if rf_arg else "prev"
 
     @property
     def vision_loaded(self) -> bool:

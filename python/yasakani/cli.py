@@ -259,17 +259,21 @@ def _add_yarn2_args(sp: argparse.ArgumentParser) -> None:
 
 
 def _add_loop_args(sp: argparse.ArgumentParser) -> None:
-    g = sp.add_argument_group("LOOPthinking mode (optional Qwen3.8-27B add-on)")
+    g = sp.add_argument_group("LOOPthinking mode (optional Qwen3.8-27B / Qwen4-35B-A3B recurrence adapter add-on)")
     g.add_argument("--loop", type=int, default=None, metavar="T",
-                   help="repeat the middle 16 layers T times (1..8) with the optional 251 MB Looped Qwen3.8 adapter "
-                        "(1 = off, 2 = balanced, 3 = accurate; default: $YASAKANI_LOOP or 1)")
+                   help="repeat the middle core layers T times (1..8) with a local recurrence adapter "
+                        "(1 = off, 2 = deep, 3 = max; default: adapter metadata, $YASAKANI_LOOP, or 1)")
     g.add_argument("--loop-omega", type=float, default=None, metavar="W",
-                   help="LoopCD-Hidden extrapolation weight in [-1, 1] applied inside <think>...</think> "
-                        "(default: 0.15 for T>=3, 0.0 for T=2, or $YASAKANI_LOOP_OMEGA)")
+                   help="LoopCD-Hidden extrapolation weight in [-1, 1] "
+                        "(default: 0.15 for Qwen3.8 T>=3, 0.0 or adapter metadata for Qwen4)")
     g.add_argument("--loop-adapter", default=None, metavar="PATH",
-                   help="local path to ckpt_200.safetensors (default: $YASAKANI_LOOP_ADAPTER, <model-dir>/loop_adapter/, or local cache)")
+                   help="local path to loop adapter (.safetensors file or Looped-Qwen4 bundle folder)")
+    g.add_argument("--loop-ref", choices=("first", "prev"), default=None,
+                   help="LoopCD-Hidden reference pass (Qwen4 only: 'first' or 'prev'; default: adapter metadata or 'first')")
+    g.add_argument("--loop-think-only", action="store_true",
+                   help="restrict LoopCD-Hidden to <think>...</think> tokens (default for Qwen3.8; opt-in for Qwen4)")
     g.add_argument("--loop-all-tokens", action="store_true",
-                   help="apply LoopCD-Hidden on all tokens instead of gating to <think>...</think> only")
+                   help="apply LoopCD-Hidden on all tokens instead of gating to <think>...</think> only (default for Qwen4)")
 
 
 def _add_wide_args(sp: argparse.ArgumentParser) -> None:
@@ -455,6 +459,10 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         raise YasakaniError("selfcheck does not support --yarn2: the reference files were made with the native rotary table")
     if yarn2 and args.max_ctx is not None and args.max_ctx > gpus.YARN2_MAX_CTX:
         raise YasakaniError("--yarn2 supports at most %d context tokens (got %d)" % (gpus.YARN2_MAX_CTX, args.max_ctx))
+    if bool(getattr(args, "loop_think_only", False)) and bool(getattr(args, "loop_all_tokens", False)):
+        raise YasakaniError("cannot combine --loop-think-only with --loop-all-tokens")
+    if getattr(args, "loop_ref", None) is not None:
+        raise YasakaniError("--loop-ref is for Qwen4-35B-A3B model folders only")
     loop_passes = loop_adapter.parse_loop_passes(getattr(args, "loop", None), env=True)
     loop_omega = loop_adapter.parse_loop_omega(getattr(args, "loop_omega", None), loop_passes, env=True)
     loop_think_only = not bool(getattr(args, "loop_all_tokens", False))
@@ -1747,7 +1755,64 @@ def _qwen4_vision_key(vision_path: Optional[Path]) -> str:
     return "q8"
 
 
-def _qwen4_plan(info: dict, args, det=None):
+def _qwen4_resolve_loop(info: dict, args) -> dict:
+    raw_passes = getattr(args, "loop", None)
+    raw_adapter = getattr(args, "loop_adapter", None)
+    raw_omega = getattr(args, "loop_omega", None)
+    raw_ref = getattr(args, "loop_ref", None)
+    think_arg = bool(getattr(args, "loop_think_only", False))
+    all_arg = bool(getattr(args, "loop_all_tokens", False))
+    zero_mode = (os.environ.get("YSKN_Q4_LOOP_ZERO") or "").strip() not in ("", "0", "false", "False")
+
+    passes = loop_adapter.parse_qwen4_loop_passes(raw_passes, env=True, default=0)
+    explicit_adapter_env = (
+        os.environ.get("YASAKANI_Q4_LOOP_ADAPTER")
+        or os.environ.get("YSKN_Q4_LOOP_ADAPTER")
+        or os.environ.get("YASAKANI_LOOP_ADAPTER")
+        or ""
+    ).strip()
+    adapter_arg = raw_adapter or (explicit_adapter_env or None)
+
+    adapter_path: Optional[Path] = None
+    meta: dict = {}
+    if passes == 0 and adapter_arg and not zero_mode:
+        adapter_path = loop_adapter.resolve_qwen4_loop_adapter(adapter_arg, info["root"], passes=None)
+        meta = loop_adapter.read_qwen4_loop_metadata(adapter_path)
+        meta_passes = meta.get("num_passes")
+        passes = loop_adapter.parse_qwen4_loop_passes(meta_passes if meta_passes is not None else 2, env=False)
+    elif passes == 0:
+        passes = 1
+
+    if passes > 1 and adapter_path is None and not zero_mode:
+        adapter_path = loop_adapter.resolve_qwen4_loop_adapter(adapter_arg, info["root"], passes=passes)
+        meta = loop_adapter.read_qwen4_loop_metadata(adapter_path)
+
+    if passes <= 1:
+        _ = loop_adapter.parse_qwen4_loop_omega(raw_omega, env=True, default=0.0)
+        _ = loop_adapter.parse_qwen4_loop_ref(raw_ref, env=True, default="first")
+        _ = loop_adapter.parse_qwen4_loop_think_only(think_arg, all_arg, env=True, default=False)
+        return dict(passes=1, adapter=None, omega=0.0, ref="first", think_only=False, zero=False)
+
+    meta_omega = meta.get("loop_cd_omega")
+    default_omega = float(meta_omega) if isinstance(meta_omega, (int, float)) else 0.0
+    omega = loop_adapter.parse_qwen4_loop_omega(raw_omega, env=True, default=default_omega)
+
+    meta_ref = str(meta.get("loop_cd_ref") or "").strip().lower()
+    default_ref = meta_ref if meta_ref in ("first", "prev") else ("prev" if zero_mode else "first")
+    ref = loop_adapter.parse_qwen4_loop_ref(raw_ref, env=True, default=default_ref)
+    think_only = loop_adapter.parse_qwen4_loop_think_only(think_arg, all_arg, env=True, default=False)
+
+    return dict(
+        passes=passes,
+        adapter=adapter_path,
+        omega=omega,
+        ref=ref,
+        think_only=think_only,
+        zero=zero_mode,
+    )
+
+
+def _qwen4_plan(info: dict, args, det=None, *, loop_passes: int = 1):
     from . import qwen4_gpu_plan as qplan
     ple_mode = _qwen4_ple_mode(args)
     kv_mode = _qwen4_kv_mode(args)
@@ -1775,6 +1840,7 @@ def _qwen4_plan(info: dict, args, det=None):
             vision=_qwen4_vision_key(info["vision"]),
             vision_auto_unload=True,
             available_ple_files=avail_ple,
+            loop_passes=loop_passes,
         )
     except qplan.Qwen4PlanError:
         # On tight 12/16 GB GPUs with v2 weights, auto-disable DFlash2 (+0.43 GiB) before failing when --draft is auto/omitted.
@@ -1792,6 +1858,7 @@ def _qwen4_plan(info: dict, args, det=None):
             vision=_qwen4_vision_key(info["vision"]),
             vision_auto_unload=True,
             available_ple_files=avail_ple,
+            loop_passes=loop_passes,
         )
         free_s = f"{vram_free / 1024.0:.2f} GiB" if vram_free is not None else "available"
         df_name = info["draft"].name if info.get("draft") is not None else df_key
@@ -1799,8 +1866,8 @@ def _qwen4_plan(info: dict, args, det=None):
             f"note: disabled auto DFlash2 drafter ({df_name}) to fit in {free_s} free VRAM (pass --draft on to force)."
         )
     if req_ctx is None and info["max_ctx"] > 0 and plan.max_ctx > info["max_ctx"]:
-        old_c_mib = qplan.cache_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode)
-        new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=plan.kv_mode)
+        old_c_mib = qplan.cache_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode, loop_passes=loop_passes)
+        new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=plan.kv_mode, loop_passes=loop_passes)
         plan.max_ctx = info["max_ctx"]
         plan.cache_gib = round(new_c_mib / 1024.0, 3)
         plan.estimated_vram_gib = round(max(0.0, plan.estimated_vram_gib - (old_c_mib - new_c_mib) / 1024.0), 2)
@@ -1808,7 +1875,7 @@ def _qwen4_plan(info: dict, args, det=None):
 
 
 def _qwen4_open_stack(args, *, warm: bool = True):
-    from .qwen4_native import DRAFT_NONE, Qwen4Engine
+    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4NativeLib
     from .qwen4_runner import Qwen4Runner
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
@@ -1823,7 +1890,12 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     if not info["ple_by_suffix"]:
         raise YasakaniError("Qwen4 model folder %s is missing a PLE sidecar (.ple8 or .ple4)" % root)
 
-    plan, ple_mode, _, det = _qwen4_plan(info, args)
+    loop_cfg = _qwen4_resolve_loop(info, args)
+    args.qwen4_loop_info = loop_cfg
+    lib = Qwen4NativeLib(getattr(args, "dll", None))
+    if loop_cfg["passes"] > 1 and not lib.supports_loop:
+        raise YasakaniError("this Qwen4 engine library does not support --loop (rebuild with q4_loop.cu)")
+    plan, ple_mode, _, det = _qwen4_plan(info, args, loop_passes=loop_cfg["passes"])
     ple_path = info["ple_by_suffix"].get(plan.ple.file_suffix)
     if ple_path is None:
         if ple_mode in ("fp8_pinned", "q4_pinned"):
@@ -1844,6 +1916,11 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     if info["vision"] is not None:
         _say("vision:  YQV4 sidecar %s (%s)" % (info["vision"].name, _human(info["vision"].stat().st_size)))
 
+    if loop_cfg["passes"] > 1:
+        ad_name = "zero-adapter" if loop_cfg["zero"] else loop_cfg["adapter"].name
+        _say("loop:    T=%d (%s, omega=%.3f, ref=%s, %s)" % (
+            loop_cfg["passes"], ad_name, loop_cfg["omega"], loop_cfg["ref"],
+            "<think> only" if loop_cfg["think_only"] else "all tokens"))
     _say("loading Qwen4-35B-A3B (%s weights, %s PLE) ..." % (
         _human(info["weights"].stat().st_size), _human(ple_path.stat().st_size)))
     t0 = time.time()
@@ -1857,7 +1934,13 @@ def _qwen4_open_stack(args, *, warm: bool = True):
         draft_path=active_draft,
         draft_mode=plan.draft_mode_code,
         use_graph=True,
-        dll=getattr(args, "dll", None),
+        loop_passes=loop_cfg["passes"] if loop_cfg["passes"] > 1 else None,
+        loop_adapter=loop_cfg["adapter"] if (loop_cfg["passes"] > 1 and not loop_cfg["zero"]) else None,
+        loop_omega=loop_cfg["omega"] if loop_cfg["passes"] > 1 else None,
+        loop_ref=loop_cfg["ref"] if loop_cfg["passes"] > 1 else None,
+        loop_think_only=loop_cfg["think_only"] if loop_cfg["passes"] > 1 else None,
+        loop_zero=True if (loop_cfg["passes"] > 1 and loop_cfg["zero"]) else None,
+        lib=lib,
     )
     vision_path = info["vision"]
     if vision_path is not None and not getattr(eng, "supports_vision", False):
@@ -1946,7 +2029,8 @@ def _qwen4_cmd_info(args) -> int:
         ids, _ = fmt.prompt([{"role": "user", "content": "hello"}])
         print("  tokenizer  ok (tiktoken vocab %d, sample prompt %d ids)" % (fmt.vocab_size, len(ids)))
         try:
-            plan, _, _, _ = _qwen4_plan(info, args)
+            loop_cfg = _qwen4_resolve_loop(info, args)
+            plan, _, _, _ = _qwen4_plan(info, args, loop_passes=loop_cfg["passes"])
             print("  plan       %s" % plan.summary())
         except Exception as ex:
             print("  plan       PROBLEM:", ex)
@@ -2071,11 +2155,17 @@ def _qwen4_cmd_serve(args) -> int:
         info, eng, fmt, runner, plan = _qwen4_open_stack(args, warm=not args.no_warmup)
         cfg.model_id = info["model_id"]
         qrun.configure_server_config(cfg)
+        li = getattr(args, "qwen4_loop_info", None) or {}
+        cfg.loop_passes = int(li.get("passes", 1))
+        cfg.loop_omega = float(li.get("omega", 0.0))
+        cfg.loop_think_only = bool(li.get("think_only", False))
+        cfg.loop_ref = str(li.get("ref", "first")) if cfg.loop_passes > 1 else ""
         state.runner = runner
-        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s, KV=%s, PLE=%s)" % (
+        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s, KV=%s, PLE=%s%s)" % (
             base, cfg.model_id,
             ", API key required" if cfg.api_key else "",
             plan.kv_mode_name, eng.ple_mode_name,
+            ", loop T=%d" % cfg.loop_passes if cfg.loop_passes > 1 else "",
         ))
         _say("stop with Ctrl+C")
         while True:
@@ -2291,7 +2381,7 @@ def _qwen4_cmd_bench(args) -> int:
         eng.close()
     mean = sum(r["tokens_per_s"] for r in rows) / len(rows)
     if args.json:
-        print(json.dumps(dict(
+        out_obj = dict(
             version=__version__,
             model=info["model_id"],
             architecture="qwen4_moe",
@@ -2303,7 +2393,16 @@ def _qwen4_cmd_bench(args) -> int:
             tokens_per_test=n_tokens,
             runs=rows,
             mean_tokens_per_s=round(mean, 1),
-        ), indent=1))
+        )
+        li = getattr(args, "qwen4_loop_info", None) or {}
+        if int(li.get("passes", 1)) > 1:
+            out_obj.update(
+                loop_passes=int(li["passes"]),
+                loop_omega=float(li.get("omega", 0.0)),
+                loop_ref=str(li.get("ref", "first")),
+                loop_think_only=bool(li.get("think_only", False)),
+            )
+        print(json.dumps(out_obj, indent=1))
     else:
         print("mean over %d run(s): %.1f tokens/s   (Qwen4-35B-A3B %s, greedy, thinking %s, %d tokens each)" % (
             len(rows), mean, plan.profile.code, "on" if args.think else "off", n_tokens))
@@ -2311,6 +2410,10 @@ def _qwen4_cmd_bench(args) -> int:
 
 
 def _qwen4_cmd_selfcheck(args) -> int:
+    root = Path(args.qwen4_model_dir)
+    loop_cfg = _qwen4_resolve_loop({"root": root}, args)
+    if loop_cfg["passes"] > 1:
+        raise YasakaniError("selfcheck does not support --loop: the reference files were made with T=1")
     info, eng, fmt, _, plan = _qwen4_open_stack(args, warm=False)
     got = []
     try:

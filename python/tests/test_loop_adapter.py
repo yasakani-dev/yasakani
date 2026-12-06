@@ -119,10 +119,15 @@ class TestLoopAdapterHelpers(unittest.TestCase):
     def test_cli_parses_loop_flags(self):
         p = cli.build_parser()
         for sub in ("serve", "chat", "bench"):
-            ns = p.parse_args([sub, "--loop", "3", "--loop-omega", "0.15", "--loop-all-tokens"])
+            ns = p.parse_args([sub, "--loop", "3", "--loop-omega", "0.15", "--loop-all-tokens", "--loop-ref", "first"])
             self.assertEqual(ns.loop, 3)
             self.assertAlmostEqual(ns.loop_omega, 0.15)
             self.assertTrue(ns.loop_all_tokens)
+            self.assertFalse(ns.loop_think_only)
+            self.assertEqual(ns.loop_ref, "first")
+            ns2 = p.parse_args([sub, "--loop", "2", "--loop-think-only", "--loop-ref", "prev"])
+            self.assertTrue(ns2.loop_think_only)
+            self.assertEqual(ns2.loop_ref, "prev")
 
     def test_runtime_profile_passes_loop_think_env(self):
         pack = SimpleNamespace(is_hf_inkling2=False, arch="qwen3_5", draft_head=None, kv_profile=None)
@@ -130,6 +135,144 @@ class TestLoopAdapterHelpers(unittest.TestCase):
             prof = RuntimeProfile.default(pack)
         self.assertEqual(prof.env.get("YSKN_LOOP_THINK_ONLY"), "1")
         self.assertEqual(prof.env.get("YSKN_LOOP_PASSES"), "3")
+
+
+class TestQwen4LoopSupport(unittest.TestCase):
+    def test_qwen4_loop_parsers_defaults_and_metadata(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in (
+                "YASAKANI_Q4_LOOP_PASSES", "YSKN_Q4_LOOP_PASSES",
+                "YASAKANI_LOOP", "YSKN_LOOP_PASSES",
+                "YASAKANI_Q4_LOOP_OMEGA", "YSKN_Q4_LOOP_OMEGA", "YASAKANI_LOOP_OMEGA",
+                "YASAKANI_Q4_LOOP_REF", "YSKN_Q4_LOOP_REF",
+                "YASAKANI_Q4_LOOP_THINK_ONLY", "YSKN_Q4_LOOP_THINK_ONLY",
+            ):
+                os.environ.pop(k, None)
+            self.assertEqual(loop_adapter.parse_qwen4_loop_passes(None), 1)
+            self.assertAlmostEqual(loop_adapter.parse_qwen4_loop_omega(None), 0.0)
+            self.assertEqual(loop_adapter.parse_qwen4_loop_ref(None), "first")
+            self.assertFalse(loop_adapter.parse_qwen4_loop_think_only(False, False))
+
+        with self.assertRaises(YasakaniError):
+            loop_adapter.parse_qwen4_loop_think_only(True, True)
+        with self.assertRaises(YasakaniError):
+            loop_adapter.parse_qwen4_loop_ref("last")
+        self.assertTrue(loop_adapter.parse_qwen4_loop_think_only(True, False))
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "mlx" / "default_t3"
+            bundle.mkdir(parents=True)
+            st_file = bundle / loop_adapter.QWEN4_DEFAULT_LOOP_FILENAME
+            st_file.write_bytes(b"stub")
+            meta_file = bundle / loop_adapter.QWEN4_DEFAULT_LOOP_META_FILENAME
+            meta_file.write_text(json.dumps({
+                "num_passes": 3,
+                "loop_cd_omega": 0.0,
+                "loop_cd_ref": "first",
+            }), encoding="utf-8")
+
+            self.assertEqual(loop_adapter.resolve_qwen4_loop_adapter(str(bundle)), st_file.resolve())
+            self.assertEqual(loop_adapter.resolve_qwen4_loop_adapter(str(st_file)), st_file.resolve())
+            self.assertEqual(loop_adapter.resolve_qwen4_loop_adapter(str(Path(td)), passes=3), st_file.resolve())
+            meta = loop_adapter.read_qwen4_loop_metadata(st_file)
+            self.assertEqual(meta["num_passes"], 3)
+            env = loop_adapter.qwen4_loop_env_overrides(3, 0.15, st_file, ref="prev", think_only=True)
+            self.assertEqual(env["YSKN_Q4_LOOP_PASSES"], "3")
+            self.assertEqual(env["YSKN_Q4_LOOP_OMEGA"], "0.1500")
+            self.assertEqual(env["YSKN_Q4_LOOP_REF"], "prev")
+            self.assertEqual(env["YSKN_Q4_LOOP_THINK_ONLY"], "1")
+            self.assertEqual(env["YSKN_Q4_LOOP_ADAPTER"], str(st_file.resolve()))
+
+    def test_qwen4_gpu_plan_loop_vram_accounting(self):
+        from yasakani import qwen4_gpu_plan as qplan
+
+        self.assertEqual(qplan.kv_bytes_per_token("rotg4", loop_passes=1), 5760)
+        self.assertEqual(qplan.kv_bytes_per_token("rotg4", loop_passes=2), 8064)
+        self.assertEqual(qplan.kv_bytes_per_token("rotg4", loop_passes=3), 10368)
+        self.assertEqual(qplan.kv_bytes_per_token("bf16", loop_passes=2), 29568)
+
+        p1 = qplan.plan_qwen4(
+            vram_total_mib=32768, vram_free_mib=31000, ram_total_mib=65536, ram_avail_mib=48000,
+            profile="P1", max_ctx=131072, drafter="off", loop_passes=1,
+        )
+        p3 = qplan.plan_qwen4(
+            vram_total_mib=32768, vram_free_mib=31000, ram_total_mib=65536, ram_avail_mib=48000,
+            profile="P1", max_ctx=131072, drafter="off", loop_passes=3,
+        )
+        self.assertGreater(p3.cache_gib, p1.cache_gib)
+        self.assertGreater(p3.estimated_vram_gib, p1.estimated_vram_gib)
+        self.assertIn("loop=T3", p3.summary())
+        self.assertEqual(p3.to_env().get("YSKN_Q4_LOOP_PASSES"), "3")
+
+    def test_qwen4_cli_loop_resolve_selfcheck_refusal_and_native_mock(self):
+        from tests.test_qwen4_pkg import MockQwen4CDll
+        from yasakani import qwen4_native as qnat
+
+        p = cli.build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir = root / "loop_t3"
+            bdir.mkdir()
+            (bdir / "loop_adapter_mlx.safetensors").write_bytes(b"stub")
+            (bdir / "loop_adapter_mlx.json").write_text(
+                json.dumps({"num_passes": 3, "loop_cd_omega": 0.0, "loop_cd_ref": "first"}),
+                encoding="utf-8",
+            )
+            (root / "qwen4.ple8").write_bytes(b"PLE8" + b"\x00" * 64)
+            (root / "model.yskn").write_bytes(b"YQK4" + b"\x00" * 64)
+            (root / "yasakani.json").write_text(json.dumps({"architecture": "qwen4_moe"}), encoding="utf-8")
+
+            args = p.parse_args(["serve", "--model-dir", str(root), "--loop-adapter", str(bdir)])
+            cfg = cli._qwen4_resolve_loop({"root": root}, args)
+            self.assertEqual(cfg["passes"], 3)
+            self.assertAlmostEqual(cfg["omega"], 0.0)
+            self.assertEqual(cfg["ref"], "first")
+            self.assertFalse(cfg["think_only"])
+
+            args1 = p.parse_args(["serve", "--model-dir", str(root), "--loop", "1", "--loop-adapter", str(bdir)])
+            cfg1 = cli._qwen4_resolve_loop({"root": root}, args1)
+            self.assertEqual(cfg1["passes"], 1)
+
+            with mock.patch.dict(os.environ, {"YASAKANI_Q4_LOOP_PASSES": "2"}, clear=False):
+                args_sc = p.parse_args(["selfcheck", "--model-dir", str(root)])
+                args_sc.qwen4_model_dir = str(root)
+                with self.assertRaises(YasakaniError):
+                    cli._qwen4_cmd_selfcheck(args_sc)
+
+            mock_old_dll = MockQwen4CDll(support_loop=False)
+            self.assertFalse(qnat.Qwen4NativeLib(cdll=mock_old_dll).supports_loop)
+
+            mock_dll = MockQwen4CDll(support_loop=True)
+            lib = qnat.Qwen4NativeLib(cdll=mock_dll)
+            self.assertTrue(lib.supports_loop)
+            eng = qnat.Qwen4Engine(
+                root / "model.yskn", root / "qwen4.ple8",
+                max_ctx=8192, loop_passes=3, loop_adapter=bdir / "loop_adapter_mlx.safetensors",
+                loop_omega=0.15, loop_ref="first", loop_think_only=False, lib=lib,
+            )
+            try:
+                self.assertEqual(eng.loop_passes, 3)
+                self.assertAlmostEqual(eng.loop_omega, 0.15, places=4)
+                self.assertEqual(eng.loop_ref, "first")
+                self.assertFalse(eng.loop_think_only)
+                self.assertEqual(eng.kv_bytes_per_tok, 5760 + 2 * 4 * 576)
+                eng.set_loop_cd(0.0, think_only=True, ref="prev")
+                self.assertAlmostEqual(eng.loop_omega, 0.0, places=4)
+                self.assertTrue(eng.loop_think_only)
+                self.assertEqual(eng.loop_ref, "prev")
+            finally:
+                eng.close()
+
+            scfg = ServerConfig(model_id="qwen4-35b-a3b")
+            scfg.loop_passes = 3
+            scfg.loop_omega = 0.15
+            scfg.loop_think_only = False
+            scfg.loop_ref = "first"
+            mj = model_json(ApiState(scfg))
+            self.assertEqual(mj["loop_passes"], 3)
+            self.assertAlmostEqual(mj["loop_omega"], 0.15)
+            self.assertFalse(mj["loop_think_only"])
+            self.assertEqual(mj["loop_ref"], "first")
 
 
 def _load_quickstart():

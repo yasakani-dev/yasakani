@@ -183,6 +183,7 @@ if(YSKN_WITH_QWEN4)
     src/qwen4/q4_lnord_dense.cu
     src/qwen4/q4_dflash2.cu
     src/qwen4/q4_vision.cu
+    src/qwen4/q4_loop.cu
     src/qwen4/engine_qwen4.cpp
   )
   add_library(q4_core OBJECT ${YSKN_Q4_CORE_SRCS})

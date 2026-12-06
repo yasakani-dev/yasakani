@@ -317,7 +317,7 @@ YSKN_Q4_API const char* yskn_q4_last_error(void) {
 }
 
 YSKN_Q4_API const char* yskn_q4_build_info(void) {
-  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1";
+  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop=1";
 }
 
 YSKN_Q4_API int32_t yskn_q4_load_vision(yskn_q4_engine* e, const char* vision_yskn_path) {
@@ -439,6 +439,34 @@ YSKN_Q4_API int32_t yskn_q4_prefill_multimodal(yskn_q4_engine* e,
   } catch (const std::exception& ex) {
     return map_exception(ex);
   }
+}
+
+YSKN_Q4_API int32_t yskn_q4_set_loop_cd(yskn_q4_engine* e, float omega, int32_t think_only, int32_t ref_first) {
+  clear_err();
+  if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine");
+  try {
+    cudaSetDevice(e->device);
+    e->eng->set_loop_cd(omega, think_only, ref_first);
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_loop_passes(const yskn_q4_engine* e) {
+  return (e && e->eng) ? e->eng->loop_passes() : 1;
+}
+
+YSKN_Q4_API float yskn_q4_loop_omega(const yskn_q4_engine* e) {
+  return (e && e->eng) ? e->eng->loop_omega() : 0.0f;
+}
+
+YSKN_Q4_API int32_t yskn_q4_loop_think_only(const yskn_q4_engine* e) {
+  return (e && e->eng) ? e->eng->loop_think_only() : 0;
+}
+
+YSKN_Q4_API int32_t yskn_q4_loop_ref_first(const yskn_q4_engine* e) {
+  return (e && e->eng) ? e->eng->loop_ref_first() : 0;
 }
 
 }  // extern "C"

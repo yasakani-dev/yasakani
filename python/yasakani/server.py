@@ -254,9 +254,10 @@ class ServerConfig:
         self.keep_tool_ids = False                        # keep tool_call ids / tool_call_id / name of tool messages (Inkling-2)
         self.vision_parts = False                         # image parts are checked by the model's runner (Inkling-2 model folders)
         self.vision_problem = ""                          # why that model reads no images (the message of a refused image)
-        self.loop_passes = 1                              # Looped Qwen3.8 passes (1 = off, 2..3 = active)
+        self.loop_passes = 1                              # Looped passes (1 = off, 2..3 = active)
         self.loop_omega = 0.0                             # LoopCD-Hidden weight
         self.loop_think_only = True                       # LoopCD gated to <think>...</think> only
+        self.loop_ref = ""                                # LoopCD reference pass ('first' | 'prev' on Qwen4)
         if qwen4:
             from .qwen4_runner import configure_server_config
             configure_server_config(self)
@@ -494,6 +495,8 @@ def model_json(state: "ApiState") -> dict:
         obj["loop_passes"] = state.cfg.loop_passes
         obj["loop_omega"] = state.cfg.loop_omega
         obj["loop_think_only"] = state.cfg.loop_think_only
+        if getattr(state.cfg, "loop_ref", ""):
+            obj["loop_ref"] = state.cfg.loop_ref
     return obj
 
 
@@ -683,6 +686,8 @@ def make_handler(state: ApiState):
                         body["loop_passes"] = cfg.loop_passes
                         body["loop_omega"] = cfg.loop_omega
                         body["loop_think_only"] = cfg.loop_think_only
+                        if getattr(cfg, "loop_ref", ""):
+                            body["loop_ref"] = cfg.loop_ref
                     sched = state.sched
                     if sched is not None:                          # --parallel N: the context above is that of every request
                         st = sched.status()

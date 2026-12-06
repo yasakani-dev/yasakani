@@ -124,6 +124,11 @@ class _MockEngineState:
         self.last_mm_grids: List[Tuple[int, int, int]] = []
         self.last_mm_vis_toks = 0
         self.last_mm_vis_hash = ""
+        self.loop_passes = int(os.environ.get("YSKN_Q4_LOOP_PASSES") or 1)
+        self.loop_omega = float(os.environ.get("YSKN_Q4_LOOP_OMEGA") or 0.0)
+        self.loop_think_only = int(os.environ.get("YSKN_Q4_LOOP_THINK_ONLY") or 0)
+        self.loop_ref_first = 1 if (os.environ.get("YSKN_Q4_LOOP_REF") or "prev").strip().lower() == "first" else 0
+        self.loop_adapter = os.environ.get("YSKN_Q4_LOOP_ADAPTER") or ""
 
     def _compute_next(self) -> int:
         self.logits.fill(-20.0)
@@ -159,6 +164,7 @@ class MockQwen4CDll:
         logits_hook: Optional[Callable[[_MockEngineState, np.ndarray], int]] = None,
         support_truncate: bool = True,
         support_vision: bool = True,
+        support_loop: bool = False,
         fail_create_msg: Optional[str] = None,
         draft_chunk: int = 3,
     ):
@@ -166,6 +172,7 @@ class MockQwen4CDll:
         self.logits_hook = logits_hook
         self.support_truncate = support_truncate
         self.support_vision = support_vision
+        self.support_loop = support_loop
         self.fail_create_msg = fail_create_msg
         self.draft_chunk = max(1, int(draft_chunk))
         self.fail_prefill_code: Optional[int] = None
@@ -177,11 +184,14 @@ class MockQwen4CDll:
         self._next_handle = 0x1000
         self._instances: Dict[int, _MockEngineState] = {}
         self._last_error_buf = C.create_string_buffer(b"", 512)
-        self._build_info_buf = C.create_string_buffer(
-            b"abi=1;arch=qwen4;cuda=mock;rotg4=1;dflash2=1;vision=1;mrope3d=1"
+        binfo = (
+            "abi=1;arch=qwen4;cuda=mock;rotg4=1;dflash2=1;vision=1;mrope3d=1"
             if support_vision
-            else b"abi=1;arch=qwen4;cuda=mock;rotg4=1;dflash2=1"
+            else "abi=1;arch=qwen4;cuda=mock;rotg4=1;dflash2=1"
         )
+        if support_loop:
+            binfo += ";loop=1"
+        self._build_info_buf = C.create_string_buffer(binfo.encode("ascii"))
 
         # Telemetry counters for assertions
         self.stats = {
@@ -434,7 +444,10 @@ class MockQwen4CDll:
             st = self._get(h)
             if st is None:
                 return -1
-            return qnat.ROTG4_TOTAL_BYTES_PER_TOK if st.kv_mode == qnat.KV_ROTG4 else qnat.BF16_TOTAL_BYTES_PER_TOK
+            extra = max(0, st.loop_passes - 1) * 4
+            if st.kv_mode == qnat.KV_ROTG4:
+                return qnat.ROTG4_TOTAL_BYTES_PER_TOK + extra * 576
+            return qnat.BF16_TOTAL_BYTES_PER_TOK + extra * 2112
 
         def _ple_mode(h: int) -> int:
             st = self._get(h)
@@ -543,8 +556,44 @@ class MockQwen4CDll:
         reg("yskn_q4_cancel", I32, [P], _cancel)
         reg("yskn_q4_truncate", I32, [P, I32], _truncate)
         reg("yskn_q4_set_sampling", I32, [P, F32, F32, I32, F32, U64], _set_sampling)
+        def _set_loop_cd(h: int, omega: float, think_only: int, ref_first: int) -> int:
+            st = self._get(h)
+            if st is None:
+                return qnat.STATUS_ERR_INVALID_ARG
+            if not (-1.0 <= float(omega) <= 1.0):
+                self._set_err(b"omega out of range")
+                return qnat.STATUS_ERR_INVALID_ARG
+            st.loop_omega = float(omega)
+            if int(think_only) >= 0:
+                st.loop_think_only = 1 if int(think_only) else 0
+            if int(ref_first) >= 0:
+                st.loop_ref_first = 1 if int(ref_first) else 0
+            return qnat.STATUS_OK
+
+        def _loop_passes(h: int) -> int:
+            st = self._get(h)
+            return st.loop_passes if st is not None else 1
+
+        def _loop_omega(h: int) -> float:
+            st = self._get(h)
+            return float(st.loop_omega) if st is not None else 0.0
+
+        def _loop_think_only(h: int) -> int:
+            st = self._get(h)
+            return int(st.loop_think_only) if st is not None else 0
+
+        def _loop_ref_first(h: int) -> int:
+            st = self._get(h)
+            return int(st.loop_ref_first) if st is not None else 0
+
         reg("yskn_q4_last_error", P, [], _last_error)
         reg("yskn_q4_build_info", P, [], _build_info)
+        if self.support_loop:
+            reg("yskn_q4_set_loop_cd", I32, [P, F32, I32, I32], _set_loop_cd)
+            reg("yskn_q4_loop_passes", I32, [P], _loop_passes)
+            reg("yskn_q4_loop_omega", F32, [P], _loop_omega)
+            reg("yskn_q4_loop_think_only", I32, [P], _loop_think_only)
+            reg("yskn_q4_loop_ref_first", I32, [P], _loop_ref_first)
 
         if self.support_vision:
             def _load_vision(h: int, path_b: bytes) -> int:
@@ -2578,6 +2627,8 @@ class TestQwen4PackageIntegration(unittest.TestCase):
         self.assertEqual(len(all_25_syms), 25)
         for sym in all_25_syms:
             self.assertIn(sym, abi_txt, f"yskn_qwen4_abi.h missing {sym}")
+        for sym in qnat.LOOP_SIGNATURES:
+            self.assertIn(sym, abi_txt, f"yskn_qwen4_abi.h missing {sym}")
 
         conv_dir = REPO_ROOT / "tools" / "convert"
         for name in ("qwen4_lnord_convert.py", "lnord_codec.py", "eval_qwen4_quality.py", "q4_vision_convert.py"):
@@ -2597,6 +2648,7 @@ class TestQwen4PackageIntegration(unittest.TestCase):
             "YSKN_Q4_BUILD",
             "120a",
             "src/qwen4/q4_vision.cu",
+            "src/qwen4/q4_loop.cu",
             "src/qwen4/qwen4_capi.cpp",
             "src/qwen4/qwen4_cli.cpp",
         ):
@@ -2617,6 +2669,8 @@ class TestQwen4PackageIntegration(unittest.TestCase):
             "q4_hc_ple.cu",
             "q4_kernels.cuh",
             "q4_linear_moe.cu",
+            "q4_loop.cu",
+            "q4_loop.hpp",
             "q4_lnord_dense.cu",
             "q4_lnord_dense.cuh",
             "q4_moe_lnord.cu",
