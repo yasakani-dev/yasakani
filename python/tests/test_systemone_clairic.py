@@ -523,27 +523,6 @@ class TestSystemOneAndClairic(unittest.TestCase):
         self.assertIsNone(mm_res["answers"]["phone"]["value"])
         self.assertGreater(mm_res["answers"]["phone"]["p_null"], 0.9)
 
-    def test_clef_resets_native_state_after_failure(self):
-        engine = object.__new__(qn.Qwen4Engine)
-        engine._lock = threading.RLock()
-        engine.max_ctx = 32
-        engine._handle = 1
-        engine._need_open = Mock()
-        engine._fed_ids = [9]
-        resets = []
-
-        def fail(*args):
-            self.assertEqual(engine.fed_ids, ())
-            engine._fed_ids.append(42)
-            raise RuntimeError("prefill failed")
-
-        engine._f = {"yskn_q4_reset": lambda handle: resets.append(handle) or 0,
-                     "yskn_q4_clef_features": fail}
-        with self.assertRaisesRegex(RuntimeError, "prefill failed"):
-            engine.clef_features([1, 2], [2])
-        self.assertEqual(engine.fed_ids, ())
-        self.assertEqual(resets, [1, 1])
-        engine._handle = None
 
     def test_http_routes_and_error_codes(self):
         tok = _MiniTok()
@@ -600,25 +579,7 @@ class TestSystemOneAndClairic(unittest.TestCase):
             self.assertEqual(code, 422)
             self.assertIn("detail", data)
 
-            cfg.clef_adapter = Mock()
-            cfg.clef_adapter.score.return_value = ({"q": [0.25, 0.75], "ok": [0.9, 0.1]}, 123)
-            record = {"state": {"invoice": 1}, "questions": {
-                "q": {"type": "choice", "instructions": "pick", "criteria": {"z": "last", "a": "first"}},
-                "ok": {"type": "noul", "instructions": "valid?"},
-            }}
-            code, data, _ = req("POST", "/v1/systemone", record)
-            self.assertEqual(code, 200)
-            self.assertEqual(data["answers"]["q"]["choice"], "a")
-            self.assertEqual(data["answers"]["ok"]["noul"], 0.9)
-            adapter_answers = data["answers"]
-            self.assertEqual(data["usage"], {"input_tokens": 123, "output_tokens": 0})
-            for override, status in (({"questions": {}}, 422), ({"debias": "reverse"}, 400),
-                                     ({"videos": ["unsupported"]}, 400)):
-                code, _, _ = req("POST", "/v1/systemone", {**record, **override})
-                self.assertEqual(code, status)
-            cfg.clef_adapter.score.assert_called_once()
-
-            # Valid /v1/extract still uses the original scorer.
+            # Valid /v1/extract
             code, data, _ = req(
                 "POST",
                 "/v1/extract",
@@ -630,16 +591,27 @@ class TestSystemOneAndClairic(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertEqual(data["answers"]["due"]["value"], "2026-11-02")
-            cfg.clef_adapter.score.assert_called_once()
 
-            # The standalone checkpoint is a decision model, not a chat engine.
             cfg.decisions_only = True
+            runner.head = Mock()
+            runner.head.score.return_value = ({"q": [0.25, 0.75], "ok": [0.9, 0.1]}, 123)
+            record = {"state": {"invoice": 1}, "questions": {
+                "q": {"type": "choice", "instructions": "pick", "criteria": {"z": "last", "a": "first"}},
+                "ok": {"type": "noul", "instructions": "valid?"},
+            }}
+            code, data, _ = req("POST", "/v1/systemone", record)
+            self.assertEqual(code, 200)
+            self.assertEqual(data["answers"]["q"]["choice"], "a")
+            self.assertEqual(data["answers"]["ok"]["noul"], 0.9)
+            self.assertEqual(data["usage"], {"input_tokens": 123, "output_tokens": 0})
+            for override, status in (({"questions": {}}, 422), ({"debias": "reverse"}, 400),
+                                     ({"videos": ["unsupported"]}, 400)):
+                code, _, _ = req("POST", "/v1/systemone", {**record, **override})
+                self.assertEqual(code, status)
+            runner.head.score.assert_called_once()
             for endpoint in ("chat/completions", "messages", "responses", "clairic", "extract"):
                 code, _, _ = req("POST", f"/v1/{endpoint}", record)
                 self.assertEqual(code, 404, endpoint)
-            code, result, _ = req("POST", "/v1/systemone", record)
-            self.assertEqual(code, 200)
-            self.assertEqual(result["answers"], adapter_answers)
         finally:
             srv.shutdown()
             srv.server_close()

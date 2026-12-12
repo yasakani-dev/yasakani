@@ -1,7 +1,6 @@
-"""Single-record text adapter for Cloudflare/clef-2 (Apache-2.0).
+"""Joint decision head for Cloudflare/clef-2 (Apache-2.0).
 
-Adapted from joint_schema_model.py: use YASAKANI prefill and gather just
-the lexical rows referenced by the record instead of a second backbone.
+Adapted from joint_schema_model.py to gather only the lexical rows used by a record.
 """
 from __future__ import annotations
 
@@ -84,7 +83,7 @@ class _Evidence(nn.Module):
         return queries + self.feedforward(self.feedforward_norm(queries))
 
 
-class ClefAdapter(nn.Module):
+class ClefHead(nn.Module):
     """CPU decision head. No checkpoint Python or tokenizer code is imported."""
 
     def __init__(self, directory):

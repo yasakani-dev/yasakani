@@ -1652,7 +1652,7 @@ def cmd_serve_clef(args) -> int:
         raise YasakaniError("serve-clef requires the full Clef-2 checkpoint, including model.safetensors.index.json")
     try:
         from safetensors import SafetensorError
-        from .clef import ClefAdapter
+        from .clef import ClefHead
         from .clef_checkpoint import ClefCheckpoint
         from .qwen4_tokenizer import Qwen4Tokenizer
     except ImportError as ex:
@@ -1663,11 +1663,11 @@ def cmd_serve_clef(args) -> int:
     def setup(_state, cfg, base):
         try:
             tokenizer = Qwen4Tokenizer(path / "tiktoken.model")
-            cfg.clef_adapter = ClefAdapter(path)
+            head = ClefHead(path)
             engine = ClefCheckpoint(path, args.device)
         except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as ex:
             raise YasakaniError(f"cannot load Clef-2 checkpoint: {ex}") from ex
-        runner = SimpleNamespace(engine=engine, tok=tokenizer)
+        runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head)
         return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
 
     return cli_common.run_serve(args, cfg, setup, hooks=cli_common.hooks_from_cli_module(sys.modules[__name__]))
@@ -1732,8 +1732,6 @@ def build_parser() -> argparse.ArgumentParser:
                          "that came after it and are read first); then it takes the next kept place, and that conversation's next turn "
                          "reads it again.  auto (the default, or $YASAKANI_MAX_WAIT): as long as reading the kept conversation again "
                          "takes, and 0.25 seconds.  Only the time in which next turns alone stood in its way counts")
-    sp.add_argument("--clef-adapter", metavar="DIR",
-                    help="Qwen4: use a local Clef-2 joint head for text /v1/systemone requests (requires yasakani[clef])")
     sp.add_argument("--conv-cache-mib", type=int, default=None, metavar="MIB",
                     help="host memory (pinned) that keeps conversations of 1024 tokens or more when another request takes the "
                          "engine, so that their next turn continues them (restored bit for bit) instead of reading them again; "
