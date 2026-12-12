@@ -1,5 +1,8 @@
 # The quality measurement, so that you can repeat it
 
+For Qwen4 tool arguments, cold versus reused prefixes and paired request timings,
+see [Qwen4 tool replay](QWEN4_TOOL_REPLAY.md). It is independent of the quality table below.
+
 日本語：品質の表（[docs/MEASUREMENTS.ja.md](../../docs/MEASUREMENTS.ja.md) の「思考文の品質比較」）を自分で測り直すための一式です。評価に使った 20 本の文章、
 元のモデルから基準を作るプログラム、公開版のエンジンで配布モデルを測るプログラム、私たちの結果が入っています。素の8bitとFP16のKVで測るときは、ソースから測定用にビルドしたエンジンを使います（手順4、[BUILDING.md](../../BUILDING.md)）。
 
