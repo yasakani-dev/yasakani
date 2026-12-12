@@ -260,6 +260,7 @@ class ServerConfig:
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         self.default_seed = None if default_seed is None else int(default_seed)
         self.steer_specs: Tuple[str, ...] = tuple(str(x) for x in (steer_specs or ()))
+        self.decisions_only = False
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
                 default_thinking_budget = int(os.environ.get("YASAKANI_THINKING_BUDGET") or 0)
@@ -908,6 +909,8 @@ def make_handler(state: ApiState):
             if self._unauthorized():
                 return
             path = self.path.split("?", 1)[0]
+            if cfg.decisions_only and path != "/v1/systemone":
+                return self._error(404, "this model serves only /v1/systemone", "not_found", close=not self._drain())
             if path not in (
                 "/v1/chat/completions",
                 "/v1/messages",
@@ -1027,7 +1030,8 @@ def make_handler(state: ApiState):
                 try:
                     with state.gen_lock:
                         if path == "/v1/systemone":
-                            result = systemone.run_systemone(runner, body, model_id=cfg.model_id)
+                            score = systemone.run_clef if cfg.decisions_only else systemone.run_systemone
+                            result = score(runner, body, model_id=cfg.model_id)
                         else:
                             result = clairic.run_clairic(runner, body, model_id=cfg.model_id)
                 except systemone.SystemOneValidationError as ex:

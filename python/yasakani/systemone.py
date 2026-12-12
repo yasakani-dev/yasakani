@@ -613,6 +613,19 @@ def _longest_common_prefix(seqs: Sequence[Sequence[int]]) -> int:
 
 
 # ---- Main System One executor ---------------------------------------------------------------------------------------
+def run_clef(runner: Any, body: Mapping[str, Any], *, model_id: str) -> Dict[str, Any]:
+    """Score one record on the standalone Clef-2 server."""
+    _, specs, debias, _ = validate_systemone(body, model_id=model_id, vision_enabled=False)
+    if body.get("videos") or debias != "none":
+        raise SystemOneAPIError(400, "Clef supports text/JSON records with debias=none only")
+    probabilities, count = runner.head.score(runner.engine, runner.tok, body, specs)
+    return {
+        "model": model_id,
+        "answers": {qid: systemone_answer(spec, probabilities[qid]) for qid, spec in specs},
+        "usage": {"input_tokens": count, "output_tokens": 0},
+    }
+
+
 def run_systemone(
     runner: Any,
     body: Mapping[str, Any],
