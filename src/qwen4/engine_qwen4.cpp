@@ -2,6 +2,7 @@
 // YASAKANI Qwen4-35B-A3B Standalone Engine Implementation
 // (v7: DenseTurbo 1-KRN Out+HC / 1-KRN HC_pre / 1020-CTA Head + Prefill BF16-TC + DFlash2 + Native LNORD + PLE4)
 #include "engine_qwen4.hpp"
+#include "q4_prefill_chunk.hpp"
 #include "q4_h2d_stage.hpp"
 #include <algorithm>
 #include <atomic>
@@ -3537,7 +3538,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   int32_t ple_ready_ctx2 = 0, ple_ready_ctx1 = 0;
   auto ple_chunk_T = [&](int chunk_pos, int chunk_off) {
     const int chunk_cap = (chunk_pos + kTmax > 2051) ? idx_chunk_cap : kTmax;
-    return std::min(std::min(chunk_cap, loop_chunk_cap), N - chunk_off);
+    return yskn_q4::prefill_chunk_rows(N - chunk_off, std::min(chunk_cap, loop_chunk_cap));
   };
   auto prepare_ple = [&](int chunk_off, int chunk_T) {
     build_ple_host(ids + chunk_off, chunk_T, ple_ctx2_h_[0], ple_ctx2_h_[1],
@@ -3567,7 +3568,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
 #endif
     cap = std::min(cap, loop_chunk_cap);
-    const int T = std::min(cap, N - off);
+    const int T = yskn_q4::prefill_chunk_rows(N - off, cap);
     const bool is_last = (off + T == N);
     ck(cudaMemcpyAsync(d_ids_, ids + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
 #if defined(YSKN_HIP_RDNA4)
@@ -3753,7 +3754,7 @@ int32_t EngineQwen4::prefill_multimodal(
     check_mm_cancel();
     int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
     cap = std::min(cap, loop_chunk_cap);
-    const int T = std::min(cap, N - off);
+    const int T = yskn_q4::prefill_chunk_rows(N - off, cap);
     const bool is_last = (off + T == N);
 
     h_vpos.clear();
