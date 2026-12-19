@@ -26,6 +26,7 @@ layout(push_constant) uniform Push {
 
 shared float s_p[256];
 shared float sv[8];
+shared float sv_sum[8]; // Other subgroups may still be reading the maxima in sv.
 shared uint si[8];
 shared float s_top_v[16];
 shared uint s_top_i[16];
@@ -47,10 +48,10 @@ void main() {
 
   float p = (tid < pc.E) ? exp(lg - mx) : 0.0;
   float ssum = subgroupAdd(p);
-  if (lane == 0u) sv[sg] = ssum;
+  if (lane == 0u) sv_sum[sg] = ssum;
   barrier();
   float tot = 0.0;
-  for (uint k = 0u; k < 8u; ++k) tot += sv[k];
+  for (uint k = 0u; k < 8u; ++k) tot += sv_sum[k];
 
   float inv_tot = (tot > 0.0) ? (1.0 / tot) : 0.0;
   s_p[tid] = (tid < pc.E) ? (p * inv_tot) : -1.0;
