@@ -132,6 +132,7 @@ class TestCiTools(unittest.TestCase):
             typedef struct yskn_q4_layer_checksum { int32_t layer; float rms; } yskn_q4_layer_checksum;
             typedef struct yskn_q4_draft_out { int32_t n_tokens; } yskn_q4_draft_out;
             typedef struct yskn_q4_info { uint32_t struct_size; } yskn_q4_info;
+            typedef struct yskn_q4_kv_info { int32_t limit; uint64_t mapped_bytes; } yskn_q4_kv_info;
             YSKN_Q4_API int32_t yskn_q4_reset(yskn_q4_engine* e);
             YSKN_Q4_API int32_t yskn_q4_step(yskn_q4_engine* e, int32_t tok_id);
         """)
@@ -147,6 +148,8 @@ class TestCiTools(unittest.TestCase):
                 _fields_ = [("n_tokens", C.c_int32)]
             class Qwen4Info(C.Structure):
                 _fields_ = [("struct_size", C.c_uint32)]
+            class Qwen4KvInfo(C.Structure):
+                _fields_ = [("limit", I32), ("mapped_bytes", C.c_uint64)]
             REQUIRED_SIGNATURES = {
                 "yskn_q4_reset": ([P], I32),
                 "yskn_q4_step": ([P, I32], I32),
@@ -173,7 +176,9 @@ class TestCiTools(unittest.TestCase):
             bad_q4_py = base_q4_py.replace(
                 '"yskn_q4_step": ([P, I32], I32),',
                 '"yskn_q4_step": ([P], I32), "yskn_q4_ghost": ([P], I32),',
-            ).replace('("flags", C.c_int32)', '("wrong_field", C.c_int32)')
+            ).replace('("flags", C.c_int32)', '("wrong_field", C.c_int32)').replace(
+                '("limit", I32), ("mapped_bytes", C.c_uint64)', '("mapped_bytes", C.c_uint64), ("limit", I32)'
+            )
             bad_yskn_py = base_yskn_py.replace(
                 'SIGNATURES = {"yskn_reset": ([P], I)}',
                 'SIGNATURES = {"yskn_reset": ([P], I), "yskn_missing": ([P], I)}',
@@ -186,6 +191,7 @@ class TestCiTools(unittest.TestCase):
             self.assertIn("argc mismatch for yskn_q4_step", joined)
             self.assertIn("yskn_q4_ghost", joined)
             self.assertIn("struct mismatch yskn_q4_create_params", joined)
+            self.assertIn("struct mismatch yskn_q4_kv_info", joined)
             self.assertIn("yskn_missing", joined)
 
     def test_unittest_runner_counts_and_exit_status(self) -> None:

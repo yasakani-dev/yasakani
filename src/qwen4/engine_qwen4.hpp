@@ -1438,6 +1438,9 @@ struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_e
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
 #include "q4_state_blob.hpp"
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+#include "q4_kv_vmm.hpp"
+#endif
 #include <atomic>
 #include <cuda_runtime.h>
 #include <map>
@@ -1581,6 +1584,8 @@ struct LayerChecksum {
   float head4[4] = {};
 };
 
+struct Q4KvRefused : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct SpecRoundResult {
   int n_tokens = 0;    // Total emitted tokens written to out_tokens (1..8)
   int n_drafted = 0;   // Draft tokens proposed (7 for DFlash2, 0 if disabled)
@@ -1681,7 +1686,12 @@ class EngineQwen4 {
   int vocab_size() const { return V_; }
   int hidden_size() const { return H_; }
   int num_layers() const { return L_; }
-  int max_ctx() const { return max_ctx_; }
+  int max_ctx() const { return kv_limit_; }
+  int kv_capacity() const { return max_ctx_; }
+  bool dynamic_kv() const;
+  size_t kv_mapped_bytes() const;
+  void set_kv_limit(int limit);
+  void reserve_kv(int end);
   int position() const { return pos_; }
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
@@ -1697,7 +1707,7 @@ class EngineQwen4 {
     return nq * (use_rotg4_ ? 576LL : 2112LL);
   }
   size_t vram_bytes() const {
-    return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
+    return vram_alloc_ + kv_mapped_bytes() + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
            loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes()
 #if defined(YSKN_HIP_RDNA4)
            + head_screen_.vram_bytes()
@@ -1777,6 +1787,8 @@ class EngineQwen4 {
   void destroy_graph();
   void release_resources() noexcept;
   void sync_streams_quiescent();
+  void trim_kv();
+  void reset_state();
   struct PointerCapture {
     const int32_t* spans;
     int fields, start_pos;
@@ -1815,6 +1827,10 @@ class EngineQwen4 {
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
+  int kv_limit_ = max_ctx_;  // max_ctx_ remains the immutable physical layout stride
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  std::unique_ptr<Q4CudaKv> kv_pages_;
+#endif
   int num_sms_ = 128;
   int sm_major_ = 0, sm_minor_ = 0, warp_size_ = 32;
   size_t max_smem_per_block_ = 98304u;

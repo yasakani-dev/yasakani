@@ -52,7 +52,8 @@ typedef enum yskn_q4_status {
   YSKN_Q4_ERR_CTX_FULL    = -7,
   YSKN_Q4_ERR_CANCELLED   = -8,
   YSKN_Q4_ERR_UNSUPPORTED = -9,
-  YSKN_Q4_ERR_INTERNAL    = -10
+  YSKN_Q4_ERR_INTERNAL    = -10,
+  YSKN_Q4_ERR_KV_RESERVE  = -11  /* Dynamic growth refused before writing; previous prefix intact. */
 } yskn_q4_status;
 
 /* KV cache representation for the 10 QSA full-attention layers. */
@@ -118,7 +119,7 @@ typedef struct yskn_q4_info {
   int32_t  vocab_size;        /* 248320 */
   int32_t  hidden_size;       /* 2048 */
   int32_t  num_layers;        /* 40 */
-  int32_t  max_ctx;           /* Allocated context capacity */
+  int32_t  max_ctx;           /* Active context limit (capacity unless dynamic KV is capped) */
   int32_t  kv_mode;           /* Active yskn_q4_kv_mode */
   int32_t  ple_mode;          /* Active yskn_q4_ple_mode (resolved if AUTO was requested) */
   int32_t  draft_mode;        /* Active yskn_q4_draft_mode */
@@ -224,6 +225,20 @@ YSKN_Q4_API int32_t         yskn_q4_ple_mode(const yskn_q4_engine* e);
 YSKN_Q4_API int32_t         yskn_q4_position(const yskn_q4_engine* e);
 YSKN_Q4_API int32_t         yskn_q4_vocab_size(const yskn_q4_engine* e);
 YSKN_Q4_API int32_t         yskn_q4_info_get(const yskn_q4_engine* e, yskn_q4_info* out_info);
+
+/* Optional CUDA RotG4 VMM control. Serialize with generation. Both arguments zero: snapshot.
+   A positive limit trims spare pages, never live tokens; a positive reserve_to preflights
+   growth without feeding tokens. Mutually exclusive. Static engines return ERR_UNSUPPORTED. */
+typedef struct yskn_q4_kv_info {
+  int32_t capacity;        /* Immutable layout stride, in tokens. */
+  int32_t limit;           /* Active admission limit, in tokens. */
+  int32_t position;        /* Committed tokens. */
+  int32_t reserved;        /* Zero. */
+  uint64_t mapped_bytes;   /* Physical KV and sparse-index backing, including page padding. */
+  uint64_t vram_bytes;     /* Engine accounting, including mapped_bytes. */
+} yskn_q4_kv_info;
+YSKN_Q4_API int32_t         yskn_q4_kv_control(yskn_q4_engine* e, int32_t limit, int32_t reserve_to,
+                                               yskn_q4_kv_info* out);
 
 /* Thread-safe request to abort an in-flight prefill/step_draft at the next chunk boundary. */
 YSKN_Q4_API int32_t         yskn_q4_cancel(yskn_q4_engine* e);

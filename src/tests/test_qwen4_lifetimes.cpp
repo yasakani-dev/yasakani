@@ -16,6 +16,18 @@
 #include <string>
 #include <vector>
 
+// The lifecycle binary links no CUDA runtime. Its mock device has no VMM driver.
+#if CUDART_VERSION >= 12050
+extern "C" cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
+    const char*, void** entry, unsigned int, unsigned long long, cudaDriverEntryPointQueryResult*) {
+#else
+extern "C" cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
+    const char*, void** entry, unsigned long long, cudaDriverEntryPointQueryResult*) {
+#endif
+  *entry = nullptr;
+  return cudaErrorNotSupported;
+}
+
 namespace {
 using yskn_mock_cuda::Fault;
 using yskn_mock_cuda::Kind;

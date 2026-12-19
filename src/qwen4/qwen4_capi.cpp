@@ -37,6 +37,7 @@ inline int32_t set_err(int32_t code, const std::string& msg) {
 inline int32_t map_exception(const std::exception& ex) {
   const std::string s = ex.what();
   g_last_error = s;
+  if (dynamic_cast<const yskn_q4::Q4KvRefused*>(&ex)) return YSKN_Q4_ERR_KV_RESERVE;
   if (s.find("exceeds max_ctx") != std::string::npos) return YSKN_Q4_ERR_CTX_FULL;
   if (s.find("cancelled") != std::string::npos) return YSKN_Q4_ERR_CANCELLED;
   if (s.find("Cannot open file") != std::string::npos || s.find("cannot open") != std::string::npos ||
@@ -289,6 +290,8 @@ YSKN_Q4_API int32_t yskn_q4_selfcheck(yskn_q4_engine* e,
       }
     }
     return YSKN_Q4_OK;
+  } catch (const yskn_q4::Q4KvRefused& ex) {
+    return set_err(YSKN_Q4_ERR_OOM_VRAM, ex.what());  // selfcheck already reset the engine
   } catch (const std::exception& ex) {
     return map_exception(ex);
   }
@@ -336,6 +339,29 @@ YSKN_Q4_API int32_t yskn_q4_info_get(const yskn_q4_engine* e, yskn_q4_info* out_
   out_info->host_ple_bytes = static_cast<uint64_t>(e->eng->host_ple_bytes());
   out_info->fixed_state_bytes = static_cast<uint64_t>(e->eng->fixed_state_bytes());
   return YSKN_Q4_OK;
+}
+
+YSKN_Q4_API int32_t yskn_q4_kv_control(yskn_q4_engine* e, int32_t limit, int32_t reserve_to,
+                                      yskn_q4_kv_info* out) {
+  clear_err();
+  if (!e || !e->eng || !out || limit < 0 || reserve_to < 0 || (limit && reserve_to))
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid dynamic KV arguments");
+  auto& engine = *e->eng;
+  if (!engine.dynamic_kv()) return set_err(YSKN_Q4_ERR_UNSUPPORTED, "Dynamic KV is off");
+  if (limit > engine.kv_capacity()) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Limit exceeds KV capacity");
+  if (limit && limit < engine.position())
+    return set_err(YSKN_Q4_ERR_CTX_FULL, "Live prefix exceeds requested KV limit");
+  try {
+    if ((limit || reserve_to) && cudaSetDevice(e->device) != cudaSuccess)
+      return set_err(YSKN_Q4_ERR_CUDA, "Cannot select KV device");
+    if (limit) engine.set_kv_limit(limit);
+    if (reserve_to) engine.reserve_kv(reserve_to);
+    *out = {engine.kv_capacity(), engine.max_ctx(), engine.position(), 0,
+            engine.kv_mapped_bytes(), engine.vram_bytes()};
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
 }
 
 YSKN_Q4_API int32_t yskn_q4_cancel(yskn_q4_engine* e) {

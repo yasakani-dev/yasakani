@@ -534,6 +534,15 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   ck(cudaEventCreateWithFlags(&ev_ple_done_, cudaEventDisableTiming), "ev_ple_done");
   int cur_dev = 0;
   ck(cudaGetDevice(&cur_dev), "cudaGetDevice");
+  if (const char* mode = std::getenv("YSKN_Q4_DYNAMIC_KV"); mode && *mode && std::strcmp(mode, "0")) {
+    if (std::strcmp(mode, "1") || !use_rotg4_)
+      throw std::invalid_argument("YSKN_Q4_DYNAMIC_KV requires 0 or 1 and RotG4");
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    kv_pages_ = std::make_unique<Q4CudaKv>(max_ctx_, Q4KvDevice(cur_dev));
+#else
+    throw std::runtime_error("YSKN_Q4_DYNAMIC_KV requires CUDA");
+#endif
+  }
   ck(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, cur_dev), "getSMCount");
 
   is_hip_ = q4_is_hip_build();
@@ -849,6 +858,25 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   }
   layers_.resize(L_);
   const int max_groups = (max_ctx_ + 3) / 4;
+  auto kv_array = [&](int heads, size_t row_bytes, int group = 1) -> void* {
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    if (kv_pages_) return kv_pages_->reserve(heads, row_bytes, group);
+#endif
+    return alloc_gpu(size_t(heads) * size_t(group == 4 ? max_groups : max_ctx_) * row_bytes);
+  };
+  auto allocate_rotg4 = [&](Q4RotG4Layer& rot) {
+    rot.enabled = true;
+    rot.max_ctx = max_ctx_;
+    rot.kp = static_cast<uint8_t*>(kv_array(2, 128));
+    rot.vp = static_cast<uint8_t*>(kv_array(2, 128));
+    rot.ks = static_cast<uint64_t*>(kv_array(2, sizeof(uint64_t)));
+    rot.vs = static_cast<uint64_t*>(kv_array(2, sizeof(uint64_t)));
+    rot.ksink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
+    rot.vsink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
+    rot.kring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
+    rot.vring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
+    rot.rtag = static_cast<int32_t*>(alloc_gpu(size_t(Q4RotG4Layer::kRing) * sizeof(int32_t)));
+  };
   int gi = 0, qi = 0;
   for (int i = 0; i < L_; ++i) {
     auto& lw = layers_[i];
@@ -912,20 +940,10 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
         lw.k_bf16 = static_cast<uint16_t*>(alloc_gpu(kv_bytes));
         lw.v_bf16 = static_cast<uint16_t*>(alloc_gpu(kv_bytes));
       } else {
-        lw.rotg4.enabled = true;
-        lw.rotg4.max_ctx = max_ctx_;
-        lw.rotg4.kp = static_cast<uint8_t*>(alloc_gpu(size_t(2) * max_ctx_ * 128));
-        lw.rotg4.vp = static_cast<uint8_t*>(alloc_gpu(size_t(2) * max_ctx_ * 128));
-        lw.rotg4.ks = static_cast<uint64_t*>(alloc_gpu(size_t(2) * max_ctx_ * sizeof(uint64_t)));
-        lw.rotg4.vs = static_cast<uint64_t*>(alloc_gpu(size_t(2) * max_ctx_ * sizeof(uint64_t)));
-        lw.rotg4.ksink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
-        lw.rotg4.vsink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
-        lw.rotg4.kring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-        lw.rotg4.vring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-        lw.rotg4.rtag = static_cast<int32_t*>(alloc_gpu(size_t(Q4RotG4Layer::kRing) * sizeof(int32_t)));
+        allocate_rotg4(lw.rotg4);
       }
-      lw.idx_kp_fp8 = static_cast<uint8_t*>(alloc_gpu(size_t(max_groups) * 128));
-      lw.idx_kp_sc = static_cast<float*>(alloc_gpu(size_t(max_groups) * sizeof(float)));
+      lw.idx_kp_fp8 = static_cast<uint8_t*>(kv_array(1, 128, 4));
+      lw.idx_kp_sc = static_cast<float*>(kv_array(1, sizeof(float), 4));
       lw.idx_tail_k = static_cast<float*>(alloc_gpu(128 * sizeof(float)));
       lw.idx_tail_pos0 = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
       lw.idx_tail_len = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
@@ -1042,20 +1060,10 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
             sl.k_bf16 = static_cast<uint16_t*>(alloc_gpu(kv_bytes));
             sl.v_bf16 = static_cast<uint16_t*>(alloc_gpu(kv_bytes));
           } else {
-            sl.rotg4.enabled = true;
-            sl.rotg4.max_ctx = max_ctx_;
-            sl.rotg4.kp = static_cast<uint8_t*>(alloc_gpu(size_t(2) * max_ctx_ * 128));
-            sl.rotg4.vp = static_cast<uint8_t*>(alloc_gpu(size_t(2) * max_ctx_ * 128));
-            sl.rotg4.ks = static_cast<uint64_t*>(alloc_gpu(size_t(2) * max_ctx_ * sizeof(uint64_t)));
-            sl.rotg4.vs = static_cast<uint64_t*>(alloc_gpu(size_t(2) * max_ctx_ * sizeof(uint64_t)));
-            sl.rotg4.ksink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
-            sl.rotg4.vsink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
-            sl.rotg4.kring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-            sl.rotg4.vring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-            sl.rotg4.rtag = static_cast<int32_t*>(alloc_gpu(size_t(Q4RotG4Layer::kRing) * sizeof(int32_t)));
+            allocate_rotg4(sl.rotg4);
           }
-          sl.idx_kp_fp8 = static_cast<uint8_t*>(alloc_gpu(size_t(max_groups) * 128));
-          sl.idx_kp_sc = static_cast<float*>(alloc_gpu(size_t(max_groups) * sizeof(float)));
+          sl.idx_kp_fp8 = static_cast<uint8_t*>(kv_array(1, 128, 4));
+          sl.idx_kp_sc = static_cast<float*>(kv_array(1, sizeof(float), 4));
           sl.idx_tail_k = static_cast<float*>(alloc_gpu(128 * sizeof(float)));
           sl.idx_tail_pos0 = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
           sl.idx_tail_len = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
@@ -1064,6 +1072,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     }
   }
 
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  if (kv_pages_) kv_pages_->seal();
+#endif
   if (host_expert_layers_ > 0) {
     std::printf("[EngineQwen4] host expert layers: %d, %.1f MiB of expert codes in pinned mapped host RAM (not in VRAM)\n",
                 host_expert_layers_, double(host_expert_bytes_) / 1048576.0);
@@ -1352,6 +1363,9 @@ void EngineQwen4::release_resources() noexcept {
   ple_stage_busy_ = false;
 
   destroy_graph();
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  kv_pages_.reset();
+#endif
   free_ckpt_slots();
   steer_.clear();
   loop_.free_all();
@@ -1461,6 +1475,49 @@ void EngineQwen4::sync_streams_quiescent() {
   if (st_ple_) ck(cudaStreamSynchronize(st_ple_), "sync st_ple");
   if (st_) ck(cudaStreamSynchronize(st_), "sync st");
   ple_stage_busy_ = false;
+}
+
+bool EngineQwen4::dynamic_kv() const {
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  return bool(kv_pages_);
+#else
+  return false;
+#endif
+}
+
+size_t EngineQwen4::kv_mapped_bytes() const {
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  if (kv_pages_) return kv_pages_->bytes();
+#endif
+  return 0;
+}
+
+void EngineQwen4::reserve_kv(int end) {
+  if (end < 0 || end > kv_limit_) throw std::runtime_error("KV reservation exceeds max_ctx");
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  if (kv_pages_ && end > kv_pages_->covered()) {
+    sync_streams_quiescent();
+    try {
+      kv_pages_->ensure(end);
+    } catch (const Q4KvOom& ex) {
+      throw Q4KvRefused(ex.what());  // ensure has rolled back all new pages
+    }
+  }
+#endif
+}
+
+void EngineQwen4::set_kv_limit(int limit) {
+  if (!dynamic_kv() || limit < 1 || limit > max_ctx_ || limit < pos_)
+    throw std::invalid_argument("Invalid KV limit for this engine or live prefix");
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  sync_streams_quiescent();
+  kv_pages_->trim(pos_, limit);
+  kv_limit_ = limit;
+#endif
+}
+
+void EngineQwen4::trim_kv() {
+  if (dynamic_kv()) set_kv_limit(kv_limit_);
 }
 
 void EngineQwen4::set_dflash_tap_mode(int mode) {
@@ -1904,6 +1961,11 @@ int EngineQwen4::encode_rgb_u8(const uint8_t* rgb_u8, int n_frames, int height_p
 }
 
 void EngineQwen4::reset() {
+  reset_state();
+  trim_kv();
+}
+
+void EngineQwen4::reset_state() {
   // Keep decode_graph_, verify_graph_, commit_graph_ cached across resets (all buffer addresses are fixed,
   // and sparse/gcap/rope_delta guards automatically recapture if needed!).
   pos_ = 0;
@@ -3603,7 +3665,7 @@ void EngineQwen4::prefill_pointer(const int32_t* ids, int n_tokens, const int32_
 int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk,
                              float* out_hidden) {
   const int N = static_cast<int>(ids.size());
-  if (pos_ + N > max_ctx_) {
+  if (N < 0 || N > kv_limit_ - pos_) {
     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
   }
   if (rope_delta_ == 0 && pos_ > 0 && N > 0) {
@@ -3619,9 +3681,10 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   if (N <= 0 || !ids) {
     throw std::invalid_argument("EngineQwen4::prefill invalid ids");
   }
-  if (pos_ + N > max_ctx_) {
+  if (N > kv_limit_ - pos_) {
     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
   }
+  reserve_kv(pos_ + N);
   frontier_logits_.invalidate();
   const bool do_pf_prof = (N >= 512) && PrefillProf::enabled();
   if (do_pf_prof) g_pf_prof.begin();
@@ -3822,7 +3885,7 @@ int32_t EngineQwen4::prefill_multimodal(
   }
   const int N = int(ids.size());
   if (N <= 0) throw std::runtime_error("EngineQwen4::prefill_multimodal empty ids");
-  if (pos_ + N > max_ctx_) {
+  if (N > kv_limit_ - pos_) {
     throw std::runtime_error("EngineQwen4::prefill_multimodal exceeds max_ctx");
   }
   if (n_vis_toks > 0 && !vis_embeds_bf16) {
@@ -3844,6 +3907,7 @@ int32_t EngineQwen4::prefill_multimodal(
   }
 
   const MRoPEPositions mrope = compute_mrope_position_ids(ids64, image_grids, video_grids);
+  reserve_kv(pos_ + N);
   const int base_rope = pos_ + rope_delta_;
 
   struct TempMmBufs {
@@ -3958,9 +4022,10 @@ int32_t EngineQwen4::prefill_multimodal(
 }
 
 int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draft) {
-  if (pos_ + 1 > max_ctx_) {
+  if (pos_ + 1 > kv_limit_) {
     throw std::runtime_error("EngineQwen4::decode_one exceeds max_ctx");
   }
+  reserve_kv(pos_ + 1);
   maybe_capture_rolling_checkpoint();
   frontier_logits_.invalidate();
   const bool sparse_now = q4_qsa_is_sparse(pos_);
@@ -4025,7 +4090,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   };
 
   const bool eff_graph = use_graph && graph_allowed_;
-  if (!dflash_ || max_draft <= 0 || max_out <= 1 || pos_ + 8 > max_ctx_) {
+  if (!dflash_ || max_draft <= 0 || max_out <= 1 || pos_ + 8 > kv_limit_) {
     int32_t nxt = decode_one(frontier_tok, eff_graph, true);
     if (samp_cfg_.stochastic()) {
       materialize_logits();
@@ -4048,6 +4113,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     return res;
   }
 
+  reserve_kv(pos_ + 8);  // verifier writes the whole tile, including rejected draft positions
   ensure_verify_buffers();
   maybe_capture_rolling_checkpoint();
   frontier_logits_.invalidate();
@@ -4632,6 +4698,7 @@ void EngineQwen4::verify_stage_m8_impl(
     out_val = best_val;
   };
 
+  reserve_kv(pos_ + 8);  // Both staged v2 and immediate verification write all eight rows.
   ensure_verify_buffers();
   maybe_capture_rolling_checkpoint();
   frontier_logits_.invalidate();
@@ -4691,10 +4758,10 @@ void EngineQwen4::verify_stage_m8(const int32_t* ids, int M, float* out_logits_o
       throw std::invalid_argument("EngineQwen4::verify_stage_m8 token ID out of range: " + std::to_string(ids[i]));
     }
   }
-  if (pos_ + M > max_ctx_) {
+  if (pos_ + M > kv_limit_) {
     throw std::runtime_error("EngineQwen4::verify_stage_m8 exceeds max_ctx");
   }
-  if (pos_ + 8 > max_ctx_ || (loop_.on && loop_.max_tokens < 8)) {
+  if (pos_ + 8 > kv_limit_ || (loop_.on && loop_.max_tokens < 8)) {
     throw std::runtime_error("EngineQwen4::verify_stage_m8: insufficient tail headroom for M=8 read-only verify");
   }
   if (cancel_token_.is_cancelled()) {
@@ -4738,7 +4805,7 @@ void EngineQwen4::verify_batch_logits(
       throw std::invalid_argument("EngineQwen4::verify_batch_logits token ID out of range: " + std::to_string(tokens[i]));
     }
   }
-  if (pos_ + n > max_ctx_) {
+  if (n > kv_limit_ - pos_) {
     throw std::runtime_error("EngineQwen4::verify_batch_logits exceeds max_ctx");
   }
   if (cancel_token_.is_cancelled()) {
@@ -4766,13 +4833,14 @@ void EngineQwen4::verify_batch_logits(
     out_val = best_val;
   };
 
-  if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
+  if (pos_ + 8 <= kv_limit_ && (!loop_.on || loop_.max_tokens >= 8)) {
     verify_stage_m8_impl(tokens, n, logits_out, argmax_out, top1_val_out);
     verify_commit_m8(n);
     return;
   }
 
-  // Fallback when fewer than 8 slots remain before max_ctx_ (or loop_.max_tokens < 8).
+  // Reserve the entire serial tail before committing its first token.
+  reserve_kv(pos_ + n);
   if (!logits_out && top1_val_out) ensure_spec_sampling_host_buf();
   for (int k = 0; k < n; ++k) {
     const int32_t nxt = decode_one(tokens[k], /*use_graph=*/false, /*update_draft=*/true);
@@ -4811,13 +4879,16 @@ void EngineQwen4::verify_nll(
     }
   }
   const int32_t n_feed = n_tokens - 1;
-  if (pos_ + n_feed > max_ctx_) {
+  if (n_feed > kv_limit_ - pos_) {
     throw std::runtime_error("EngineQwen4::verify_nll exceeds max_ctx");
   }
   if (cancel_token_.is_cancelled()) {
     throw std::runtime_error("EngineQwen4::verify_nll cancelled");
   }
 
+  // Reserve all padded verification tiles before committing the prefix.
+  const int64_t padded = int64_t(pos_) + eval_start + ((int64_t(n_feed) - eval_start + 7) / 8) * 8;
+  reserve_kv(padded <= kv_limit_ ? int(padded) : pos_ + n_feed);
   if (eval_start > 0) {
     std::vector<int32_t> prefix(tokens, tokens + eval_start);
     (void)prefill(prefix, nullptr);
@@ -4884,7 +4955,7 @@ void EngineQwen4::verify_nll(
     const int chunk = std::min<int>(8, n_eval - done);
     const int32_t* chunk_toks = tokens + eval_start + done;
 
-    if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
+    if (pos_ + 8 <= kv_limit_ && (!loop_.on || loop_.max_tokens >= 8)) {
       ensure_verify_buffers();
       frontier_logits_.invalidate();
       int32_t ids8[8];
@@ -4927,6 +4998,9 @@ void EngineQwen4::verify_nll(
 }
 
 void EngineQwen4::profile_decode(int iters) {
+  if (iters <= 0 || int64_t(pos_) + iters + 4 > kv_limit_)
+    throw std::invalid_argument("profile_decode exceeds max_ctx");
+  reserve_kv(pos_ + iters + 4);
   frontier_logits_.invalidate();
   if (!graph_allowed_ || loop_.on) {
     cudaEvent_t step_start = nullptr, step_end = nullptr;
@@ -5329,6 +5403,9 @@ void EngineQwen4::profile_decode(int iters) {
 }
 
 void EngineQwen4::profile_verify_m8(int iters) {
+  if (iters <= 0 || int64_t(pos_) + 4LL * iters + 20 > kv_limit_)
+    throw std::invalid_argument("profile_verify_m8 exceeds max_ctx");
+  reserve_kv(pos_ + 4 * iters + 20);
   frontier_logits_.invalidate();
   ensure_verify_buffers();
   if (!graph_allowed_ || loop_.on) {
@@ -5955,6 +6032,8 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   // the host section is parsed into a new controller before anything is written; it replaces hybrid_ only at the end
   HybridSpecController hy;
   if (!q4_state_take_host(hybrid_, host, n, hd, &hy, &why)) throw Q4StateRefused("state_restore: " + why);
+  if (hd.pos > kv_limit_) throw Q4StateRefused("state_restore: prefix exceeds active KV limit");
+  reserve_kv(hd.pos);
   // from here on the live state is overwritten: wait for everything in flight on it first
   ck(cudaStreamSynchronize(st_ple_), "state_restore sync ple");
   ck(cudaStreamSynchronize(st_), "state_restore sync");
@@ -5995,6 +6074,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   }
   if (!hd.logits_unavailable) frontier_logits_.publish(pos_);
   capture_prompt_boundary_checkpoint();
+  trim_kv();
 }
 
 // ---- lightweight 4-slot host-pinned non-KV recurrent checkpoint ring (`yskn_q4_truncate`) -------------------------------------
@@ -6264,10 +6344,13 @@ bool EngineQwen4::truncate(int32_t new_pos) {
     if (new_pos <= kQ4CkptMaxReplayFromZero && fed_history_base_pos_ == 0 && new_pos <= hist_end_pos) {
       std::vector<int32_t> replay_from_zero(
           fed_history_.begin(), fed_history_.begin() + static_cast<ptrdiff_t>(new_pos));
-      reset();
+      // Replaying from zero must not release the only backing for this prefix
+      // and then fail to get it back after the recurrent state was reset.
+      reset_state();
       (void)prefill_internal(replay_from_zero.data(), new_pos, nullptr,
                              /*capture_prompt_ckpt=*/true, /*out_hidden=*/nullptr,
                              /*compute_logits=*/false);
+      trim_kv();
       return true;
     }
     return false;
@@ -6343,6 +6426,7 @@ bool EngineQwen4::truncate(int32_t new_pos) {
                            /*capture_prompt_ckpt=*/false, /*out_hidden=*/nullptr,
                            /*compute_logits=*/false);
   }
+  trim_kv();
   return true;
 }
 

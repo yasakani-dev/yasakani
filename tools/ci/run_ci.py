@@ -110,6 +110,7 @@ QWEN4_STRUCT_MAP: Tuple[Tuple[str, str], ...] = (
     ("yskn_q4_layer_checksum", "Qwen4LayerChecksum"),
     ("yskn_q4_draft_out", "Qwen4DraftOut"),
     ("yskn_q4_info", "Qwen4Info"),
+    ("yskn_q4_kv_info", "Qwen4KvInfo"),
 )
 
 
