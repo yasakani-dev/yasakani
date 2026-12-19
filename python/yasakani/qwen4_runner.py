@@ -702,6 +702,91 @@ class Qwen4PreparedImage:
     digest: str  # SHA-256 hex digest
 
 
+# ---- GPU0 free-VRAM probe (Vision CUDA / Vulkan fallback auto-routing) -------------------------------------------
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+_NVML_LOCK = threading.Lock()
+_NVML_STATE: Dict[str, Any] = {"tried": False, "lib": None, "handle": None}
+_VISION_CUDA_STAY_MIN_FREE_MIB = 512  # an already-loaded CUDA tower stays while at least this much VRAM is free
+
+
+def _nvml_handle() -> Tuple[Any, Any]:
+    """(lib, device-0 handle) from NVML, initialised once per process; (None, None) when unavailable."""
+    with _NVML_LOCK:
+        if _NVML_STATE["tried"]:
+            return _NVML_STATE["lib"], _NVML_STATE["handle"]
+        _NVML_STATE["tried"] = True
+        names: List[str] = []
+        if os.name == "nt":
+            names.append("nvml.dll")
+            pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
+            names.append(os.path.join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll"))
+            names.append(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"))
+        else:
+            names.extend(["libnvidia-ml.so.1", "libnvidia-ml.so"])
+        lib = None
+        for nm in names:
+            try:
+                lib = ctypes.CDLL(nm)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            return None, None
+        try:
+            init = getattr(lib, "nvmlInit_v2", None) or lib.nvmlInit
+            init.restype = ctypes.c_int
+            if int(init()) != 0:
+                return None, None
+            get_h = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or lib.nvmlDeviceGetHandleByIndex
+            get_h.restype = ctypes.c_int
+            get_h.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            handle = ctypes.c_void_p()
+            if int(get_h(0, ctypes.byref(handle))) != 0:
+                return None, None
+            lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+            lib.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+        except (AttributeError, OSError):
+            return None, None
+        _NVML_STATE["lib"], _NVML_STATE["handle"] = lib, handle
+        return lib, handle
+
+
+def _query_gpu0_free_mib() -> Optional[int]:
+    """Free VRAM of physical GPU 0 in MiB (NVML, else ``nvidia-smi``); None when it cannot be read."""
+    lib, handle = _nvml_handle()
+    if lib is not None:
+        try:
+            mem = _NvmlMemory()
+            if int(lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem))) == 0:
+                return int(mem.free // (1024 * 1024))
+        except Exception:
+            pass
+    try:
+        import subprocess
+
+        kw: Dict[str, Any] = {}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, timeout=5, check=False, **kw,
+        ).stdout
+        first = out.decode("ascii", "replace").strip().splitlines()[0].strip()
+        return int(float(first))
+    except Exception:
+        return None
+
+
+def _vision_log(msg: str) -> None:
+    try:
+        print("[vision] " + msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 class Qwen4VisionConfig:
     """Lazy on-demand Vision Tower configuration attached to ``Qwen4Runner.vision``.
 
@@ -719,6 +804,9 @@ class Qwen4VisionConfig:
         auto_unload: bool = False,
         cache_bytes: int = QWEN4_VISION_CACHE_MAX_BYTES,
         vk_options: Any = None,
+        vision_fallback_path: Optional[str | os.PathLike[str]] = None,
+        vision_fallback_vk: Any = None,
+        vision_cuda_min_free_mib: int = 1280,
     ):
         """``vk_options``: ``qwen4_vision_vk.VkMtmdOptions`` for ``--vision-backend vk-mtmd`` (``vision_path`` is then the mmproj
         GGUF, encoded on a Vulkan device by llama.cpp mtmd); None (default): the engine's own CUDA Vision Tower."""
@@ -727,6 +815,15 @@ class Qwen4VisionConfig:
         self._vk_options = vk_options
         self._vk_encoder: Any = None
         self._vk_lock = threading.Lock()
+        # CUDA primary (.yskn) + optional Vulkan iGPU fallback (mmproj .gguf) chosen per image by free GPU0 VRAM
+        self.vision_fallback_path: Optional[str] = (
+            str(Path(os.path.abspath(os.fspath(vision_fallback_path))))
+            if (vision_fallback_path and self.backend == "cuda") else None
+        )
+        self._vk_fallback_options = vision_fallback_vk
+        self.vision_cuda_min_free_mib = max(0, int(vision_cuda_min_free_mib))
+        self._vk_fallback_encoder: Any = None
+        self._last_backend: Optional[str] = None
         if allow_local_files not in (False, None, True):
             allow_local_files = str(Path(os.path.abspath(os.fspath(allow_local_files))))
         self.allow_local_files: bool | str = allow_local_files or False
@@ -773,6 +870,8 @@ class Qwen4VisionConfig:
                     return hit
         if self.backend == "vk-mtmd":
             embeds = self._vk().encode_rgb_u8(img.rgb_u8)
+        elif self.vision_fallback_path:
+            embeds = self._encode_routed(engine, img)
         else:
             if not engine.vision_loaded:
                 engine.load_vision(self.vision_path)
@@ -810,12 +909,79 @@ class Qwen4VisionConfig:
                 )
             return self._vk_encoder
 
-    def unload_external(self) -> None:
-        """Free the Vulkan mtmd encoder of ``vk-mtmd`` if it is loaded (no-op for the CUDA backend)."""
+    def _get_vk_fallback_encoder(self) -> Any:
+        """The Vulkan mtmd encoder of --vision-fallback-file (created on first use; it loads itself)."""
+        if not self.vision_fallback_path:
+            raise Qwen4Error("no Vulkan vision fallback file is configured")
         with self._vk_lock:
-            enc = self._vk_encoder
-        if enc is not None and enc.is_loaded:
-            enc.unload()
+            if self._vk_fallback_encoder is None:
+                from .qwen4_vision_vk import VulkanMtmdVisionEncoder
+
+                self._vk_fallback_encoder = VulkanMtmdVisionEncoder(
+                    self.vision_fallback_path, self._vk_fallback_options, max_image_tokens=self.max_image_tokens
+                )
+            return self._vk_fallback_encoder
+
+    def _note_backend(self, backend: str, msg: str) -> None:
+        """Log the chosen encoder once per switch."""
+        if backend != self._last_backend:
+            self._last_backend = backend
+            _vision_log(msg)
+
+    @staticmethod
+    def _fmt_free(free_mib: Optional[int]) -> str:
+        return "unknown" if free_mib is None else "%d MiB" % free_mib
+
+    def _encode_routed(self, engine: Qwen4Engine, img: Qwen4PreparedImage) -> np.ndarray:
+        """CUDA Vision Tower when GPU0 has room, else the Vulkan iGPU fallback encoder."""
+        free_mib = _query_gpu0_free_mib()
+        fs = self._fmt_free(free_mib)
+        use_cuda: bool
+        if engine.vision_loaded:
+            use_cuda = free_mib is None or free_mib >= _VISION_CUDA_STAY_MIN_FREE_MIB
+            if use_cuda:
+                self._note_backend("cuda", "using CUDA (loaded, free=%s >= %d MiB)" % (fs, _VISION_CUDA_STAY_MIN_FREE_MIB))
+            else:
+                try:
+                    engine.unload_vision()
+                except Exception as ex:
+                    _vision_log("CUDA vision unload failed: %s" % ex)
+                self._note_backend(
+                    "vulkan",
+                    "falling back to Vulkan iGPU (free=%s < %d MiB; CUDA tower unloaded)" % (fs, _VISION_CUDA_STAY_MIN_FREE_MIB),
+                )
+        else:
+            use_cuda = free_mib is None or free_mib >= self.vision_cuda_min_free_mib
+            if use_cuda:
+                self._last_backend = "cuda"
+                _vision_log("using CUDA (free=%s >= %d MiB)" % (fs, self.vision_cuda_min_free_mib))
+            else:
+                self._note_backend(
+                    "vulkan", "falling back to Vulkan iGPU (free=%s < %d MiB)" % (fs, self.vision_cuda_min_free_mib)
+                )
+        if use_cuda:
+            try:
+                if not engine.vision_loaded:
+                    engine.load_vision(self.vision_path)
+                return engine.encode_rgb_u8(img.rgb_u8)
+            except Exception as ex:
+                try:
+                    if engine.vision_loaded:
+                        engine.unload_vision()
+                except Exception:
+                    pass
+                self._last_backend = "vulkan"
+                _vision_log("falling back to Vulkan iGPU (CUDA vision failed: %s: %s)" % (type(ex).__name__, ex))
+        return self._get_vk_fallback_encoder().encode_rgb_u8(img.rgb_u8)
+
+    def unload_external(self) -> None:
+        """Free the Vulkan mtmd encoders (``vk-mtmd`` primary and the --vision-fallback-file one) if loaded
+        (no-op for the CUDA tower)."""
+        with self._vk_lock:
+            encs = (self._vk_encoder, self._vk_fallback_encoder)
+        for enc in encs:
+            if enc is not None and enc.is_loaded:
+                enc.unload()
 
     def close(self) -> None:
         self.unload_external()
@@ -1462,6 +1628,9 @@ class Qwen4Runner:
         vision_max_request_image_tokens: Optional[int] = None,
         vision_auto_unload: bool = False,
         vision_vk: Any = None,
+        vision_fallback_path: Optional[str | os.PathLike[str]] = None,
+        vision_fallback_vk: Any = None,
+        vision_cuda_min_free_mib: int = 1280,
         model_id: str = "qwen4-35b-a3b",
         loop_passes: Optional[int] = None,
         loop_adapter: Optional[str | os.PathLike[str]] = None,
@@ -1496,6 +1665,9 @@ class Qwen4Runner:
                 max_request_image_tokens=vision_max_request_image_tokens,
                 auto_unload=vision_auto_unload,
                 vk_options=vision_vk,
+                vision_fallback_path=vision_fallback_path,
+                vision_fallback_vk=vision_fallback_vk,
+                vision_cuda_min_free_mib=vision_cuda_min_free_mib,
             )
         else:
             self._vision = vision
@@ -1676,8 +1848,11 @@ class Qwen4Runner:
         """Explicitly release on-demand Vision Tower GPU VRAM."""
         if getattr(self._vision, "backend", "cuda") == "vk-mtmd":
             self._vision.unload_external()
-        elif self.engine is not None and self.engine.vision_loaded:
-            self.engine.unload_vision()
+        else:
+            if self.engine is not None and self.engine.vision_loaded:
+                self.engine.unload_vision()
+            if getattr(self._vision, "vision_fallback_path", None):   # also free the Vulkan fallback encoder
+                self._vision.unload_external()
         if self._vision is not None and hasattr(self._vision, "clear_cache"):
             self._vision.clear_cache()
 

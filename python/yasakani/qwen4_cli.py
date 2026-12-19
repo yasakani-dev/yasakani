@@ -280,6 +280,14 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
                         vision_path = p
                         break
 
+    # optional Vulkan iGPU fallback for the CUDA Vision Tower, picked per image by free GPU0 VRAM.
+    vision_fallback_path, vision_fallback_vk, vision_fallback_note = vision_fallback_options(args, cli_vision, vision_vk)
+    if vision_fallback_path is not None and vision_path is None:
+        # no CUDA tower found: the fallback mmproj becomes the only (vk-mtmd) encoder
+        vision_path, vision_backend, vision_vk = vision_fallback_path, "vk-mtmd", vision_fallback_vk
+        vision_fallback_path, vision_fallback_vk = None, None
+        vision_fallback_note = "no CUDA Vision Tower found; the fallback mmproj is the only (Vulkan) encoder"
+
     tok_path = _resolve_file(root, files.get("tokenizer"))
     if tok_path is None and not (root / "tiktoken.model").is_file():
         for sd in shared_dirs:
@@ -301,8 +309,48 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
         "vision": vision_path,
         "vision_backend": vision_backend if vision_path is not None else "cuda",
         "vision_vk": vision_vk if vision_path is not None else None,
+        "vision_fallback": vision_fallback_path if vision_path is not None else None,
+        "vision_fallback_vk": vision_fallback_vk if vision_path is not None else None,
+        "vision_fallback_note": vision_fallback_note,
         "tokenizer": tok_path,
     }
+
+
+def vision_fallback_options(args, cli_vision=None, vision_vk=None):
+    """``(mmproj Path or None, VkMtmdOptions or None, note or None)`` of --vision-fallback-file
+    (``$YASAKANI_Q4_VISION_FALLBACK_FILE``).  The llama.cpp folder / device come from --vision-vk-llama-dir / --vision-vk-device
+    (or their variables; the folder has no default, the device defaults to ``auto``).  Ignored (with a note) when the primary
+    backend is vk-mtmd."""
+    cli_fb = getattr(args, "vision_fallback_file", None)
+    if cli_vision == "off" and cli_fb:
+        raise YasakaniError("cannot combine --vision off with --vision-fallback-file")
+    if cli_vision == "off":
+        return None, None, None
+    explicit = cli_fb or (get_env("YSKN_Q4_VISION_FALLBACK_FILE", "YASAKANI_Q4_VISION_FALLBACK_FILE") or "").strip() or None
+    if not explicit:
+        return None, None, None
+    if vision_vk is not None:
+        return None, None, "--vision-fallback-file ignored: the primary vision backend is already vk-mtmd"
+    from . import qwen4_vision_vk as vk
+    try:
+        mmproj = vk.check_mmproj(explicit)
+        opts = vk.resolve_options(getattr(args, "vision_vk_llama_dir", None), getattr(args, "vision_vk_device", None))
+        vk.check_llama_dir(opts.llama_dir)
+    except vk.VkMtmdError as ex:
+        raise YasakaniError("--vision-fallback-file: %s" % ex) from None
+    return Path(mmproj), opts, None
+
+
+def vision_cuda_min_free_mib(args) -> int:
+    """--vision-cuda-min-free-mib, else ``$YASAKANI_VISION_CUDA_MIN_FREE_MIB``, else 1280 (clamped >= 0)."""
+    v = getattr(args, "vision_cuda_min_free_mib", None)
+    if v is None:
+        env_min = (get_env("YSKN_VISION_CUDA_MIN_FREE_MIB", "YASAKANI_VISION_CUDA_MIN_FREE_MIB") or "").strip()
+        try:
+            v = int(env_min) if env_min else 1280
+        except ValueError:
+            raise YasakaniError("YASAKANI_VISION_CUDA_MIN_FREE_MIB must be an integer (MiB), got %r" % env_min) from None
+    return max(0, int(v))
 
 
 def vision_backend_options(args):
@@ -574,6 +622,12 @@ def open_stack(args, *, warm: bool = True):
             info["vision"].name, h.human(info["vision"].stat().st_size), info["vision_vk"].device, info["vision_vk"].llama_dir))
     elif info["vision"] is not None:
         h.say("vision:  YQV4 sidecar %s (%s)" % (info["vision"].name, h.human(info["vision"].stat().st_size)))
+    if info.get("vision_fallback_note"):
+        h.say("vision:  %s" % info["vision_fallback_note"])
+    if info["vision"] is not None and info.get("vision_fallback") is not None:
+        h.say("vision:  CUDA primary %s (needs >= %d MiB free GPU0 VRAM) + Vulkan fallback %s on %s via %s" % (
+            info["vision"].name, vision_cuda_min_free_mib(args), info["vision_fallback"].name,
+            info["vision_fallback_vk"].device, info["vision_fallback_vk"].llama_dir))
     if loop_passes > 1 and loop_adapter_path is not None:
         h.say("LOOPthinking mode (Qwen4): T=%d, omega=%.2f (%s), adapter %s" % (
             loop_passes, loop_omega, "<think> only" if loop_think_only else "all tokens", loop_adapter_path.name))
@@ -733,6 +787,9 @@ def open_stack(args, *, warm: bool = True):
             vision_max_request_image_tokens=getattr(args, "vision_max_request_image_tokens", None),
             vision_auto_unload=not keep_vision_resident,
             vision_vk=vision_vk,
+            vision_fallback_path=info.get("vision_fallback") if (vision_path is not None and vision_vk is None) else None,
+            vision_fallback_vk=info.get("vision_fallback_vk") if (vision_path is not None and vision_vk is None) else None,
+            vision_cuda_min_free_mib=vision_cuda_min_free_mib(args),
             model_id=info["model_id"],
             loop_passes=loop_passes,
             loop_adapter=loop_adapter_path,

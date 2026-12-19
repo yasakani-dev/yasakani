@@ -277,6 +277,14 @@ def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) 
     g.add_argument("--vision-vk-llama-dir", default=None, metavar="DIR",
                    help="folder with a Vulkan build of llama.cpp (mtmd, llama, ggml, ggml-base, ggml-vulkan and ggml-cpu "
                         "libraries; nothing is bundled) for --vision-backend vk-mtmd.  Default: $YASAKANI_VISION_VK_LLAMA_DIR")
+    g.add_argument("--vision-fallback-file", default=None, metavar="PATH",
+                   help="Qwen4 mmproj GGUF encoded on a Vulkan iGPU (llama.cpp mtmd, as --vision-backend vk-mtmd) "
+                        "when GPU0 has too little free VRAM for the CUDA Vision Tower (or it fails); the CUDA tower (.yskn from "
+                        "--vision-file / the model folder) stays primary.  Uses --vision-vk-llama-dir / --vision-vk-device "
+                        "(or their variables).  Default: $YASAKANI_Q4_VISION_FALLBACK_FILE")
+    g.add_argument("--vision-cuda-min-free-mib", type=int, default=None, metavar="MIB",
+                   help="free GPU0 VRAM (MiB) needed to load the CUDA Vision Tower; below it images go to the "
+                        "--vision-fallback-file encoder.  Default: $YASAKANI_VISION_CUDA_MIN_FREE_MIB or 1280")
 
 
 def _add_suppress_args(sp: argparse.ArgumentParser) -> None:

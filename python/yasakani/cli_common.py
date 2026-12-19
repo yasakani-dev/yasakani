@@ -242,6 +242,11 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
         env_var="YSKN_VISION_VK_LLAMA_DIR",
         neutral_values=(None, ""),
     ),
+    # Qwen4 CUDA primary / Vulkan iGPU fallback vision routing
+    "vision_fallback_file": _opt("--vision-fallback-file", "vision_fallback_file", _F_Q4, _C_Q4,
+                                 "Qwen4 Vulkan vision fallback option only"),
+    "vision_cuda_min_free_mib": _opt("--vision-cuda-min-free-mib", "vision_cuda_min_free_mib", _F_Q4, _C_Q4,
+                                     "Qwen4 Vulkan vision fallback option only"),
     # Qwen3.8 CPU/mtmd vision options
     "mmproj": _opt("--mmproj", "mmproj", _F_Q35, _C_SERVE, "Qwen3.8 CPU vision projector option only", env_var="YASAKANI_MMPROJ", neutral_values=(None, ""), note_attr="qwen_vision_env_noted", env_ignore_note=_Q35_VIS_NOTE % "YASAKANI_MMPROJ", family_errors={"inkling2": _QWEN_VISION_INK2_MSG}),
     "llama_dir": _opt("--llama-dir", "llama_dir", _F_Q35, _C_SERVE, "Qwen3.8 CPU vision encoder option only", env_var="YASAKANI_LLAMA_DIR", neutral_values=(None, ""), note_attr="qwen_vision_env_noted", env_ignore_note=_Q35_VIS_NOTE % "YASAKANI_LLAMA_DIR", family_errors={"inkling2": _QWEN_VISION_INK2_MSG}),
