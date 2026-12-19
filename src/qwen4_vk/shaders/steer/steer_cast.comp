@@ -54,6 +54,28 @@ float block_sum(float v) {
   return tot;
 }
 
+// Match the CUDA gate's round-to-nearest sqrt. A one-ulp underestimate
+// can turn equality with tau into a positive edit and increment fired.
+float cast_norm(float ss) {
+  if (!(ss > 0.0) || isinf(ss)) return ss;
+  int exponent;
+  uint m = q4_significand(floatBitsToUint(ss), exponent);
+  if ((exponent & 1) != 0) {
+    m <<= 1u;
+    exponent -= 1;
+  }
+  // Compute the root in units of its last significand bit. Use the
+  // hardware estimate only as a seed, then bracket the exact root.
+  uint64_t n = uint64_t(m) << 23u;
+  uint64_t q = uint64_t(sqrt(float(n)));
+  while (q * q > n) --q;
+  while ((q + 1ul) * (q + 1ul) <= n) ++q;
+  // n is integral, so it cannot equal (q + 0.5)^2 = q*q + q + 0.25.
+  if (n - q * q > q) ++q;
+  // Include the implicit bit in the addition so a carry rounds up the exponent.
+  return uintBitsToFloat((uint(exponent / 2 + 126) << 23u) + uint(q));
+}
+
 void stats_inc(uint lo_idx, uint hi_idx) {
   uint old_lo = atomicAdd(stats_u32[lo_idx], 1u);
   if (old_lo == 0xFFFFFFFFu) {
@@ -82,7 +104,7 @@ void main() {
       float v = s_y[d];
       ss = fma(v, v, ss);
     }
-    norm_before = sqrt(block_sum(ss));
+    norm_before = cast_norm(block_sum(ss));
   }
 
   bool any_edit = false;
@@ -144,7 +166,7 @@ void main() {
       float v = s_out[d];
       ss_after = fma(v, v, ss_after);
     }
-    float norm_after = sqrt(block_sum(ss_after));
+    float norm_after = cast_norm(block_sum(ss_after));
     if (norm_after > 1e-8) {
       float ratio = q4_div_rne(norm_before, norm_after);
       for (uint d = tid; d < D; d += 256u) {
