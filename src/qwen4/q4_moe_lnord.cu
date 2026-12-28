@@ -5543,12 +5543,13 @@ k_q4_moe_lnord_w2_direct(
 #define LNO_SET_MAX_SMEM(fn) do { (void)(fn); } while (0)
 #else
 #define LNO_SET_MAX_SMEM(fn) do { \
-  static bool lno_smem_done_ = false; \
-  if (!lno_smem_done_) { \
+  static std::atomic<bool> lno_smem_done_[kQ4MaxDevices] = {}; \
+  const int lno_slot_ = q4_current_device_slot(); \
+  if (!lno_smem_done_[lno_slot_].load(std::memory_order_relaxed)) { \
     cudaFuncSetAttribute(reinterpret_cast<const void*>(fn), \
                          cudaFuncAttributePreferredSharedMemoryCarveout, \
                          cudaSharedmemCarveoutMaxShared); \
-    lno_smem_done_ = true; \
+    lno_smem_done_[lno_slot_].store(true, std::memory_order_relaxed); \
   } \
 } while (0)
 #endif

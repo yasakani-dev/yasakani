@@ -9,6 +9,7 @@
 #if defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP) || defined(__HIPCC__)
 #include <mma.h>
 #endif
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -139,6 +140,18 @@ __device__ __forceinline__ uint8_t q4_f32_to_e4m3_u8(float x) {
 #endif
 }
 
+// Capability answers are cached per CUDA ordinal: with multiple GPUs one process may drive different
+// compute capabilities (e.g. sm_75 + sm_86), so a process-wide answer would be wrong for one of them.
+constexpr int kQ4MaxDevices = 64;
+inline int q4_current_device_slot() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  return (dev >= 0 && dev < kQ4MaxDevices) ? dev : 0;
+}
+
 // Host-side runtime SM80+ capability check (false on HIP, forced V100/AMD sim, YSKN_VOLTA_PATH=1, CC<8, or PTX<80)
 template <typename KernelFn>
 inline bool q4_probe_sm80(KernelFn probe_fn) {
@@ -166,8 +179,14 @@ inline bool q4_probe_sm80(KernelFn probe_fn) {
 
 template <typename KernelFn>
 inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
-  static const bool supported = q4_probe_sm80(probe_fn);
-  return supported;
+  static std::atomic<signed char> cached[kQ4MaxDevices] = {};  // 0 = not probed, 1 = no, 2 = yes
+  const int slot = q4_current_device_slot();
+  signed char v = cached[slot].load(std::memory_order_relaxed);
+  if (v == 0) {
+    v = q4_probe_sm80(probe_fn) ? 2 : 1;
+    cached[slot].store(v, std::memory_order_relaxed);
+  }
+  return v == 2;
 }
 
 // Host-side runtime check for V100 (sm_70) / AMD HIP / virtual-silicon WMMA kernels.
@@ -183,8 +202,10 @@ inline bool q4_runtime_use_wmma(KernelFn wmma_fn) {
   (void)wmma_fn;
   return true;
 #else
-  static int s_cached = -1;
-  if (s_cached < 0) {
+  static std::atomic<signed char> cached[kQ4MaxDevices] = {};  // 0 = not probed, 1 = no, 2 = yes
+  const int slot = q4_current_device_slot();
+  signed char v = cached[slot].load(std::memory_order_relaxed);
+  if (v == 0) {
     int dev = 0, major = 0;
     bool use = false;
     if (cudaGetDevice(&dev) == cudaSuccess &&
@@ -200,9 +221,10 @@ inline bool q4_runtime_use_wmma(KernelFn wmma_fn) {
         }
       }
     }
-    s_cached = use ? 1 : 0;
+    v = use ? 2 : 1;
+    cached[slot].store(v, std::memory_order_relaxed);
   }
-  return s_cached == 1;
+  return v == 2;
 #endif
 }
 
