@@ -422,6 +422,38 @@ def loop_options(args, *, allow_env: bool = True):
 
 
 # ---- planning & stack open -------------------------------------------------------------------------------------------------------
+def split_front_gpu(det, args):
+    """The GPU of the first layers for ``--split-layer N --front-device G``; None without a split."""
+    if not getattr(args, "split_layer", None):
+        if getattr(args, "front_device", None) is not None:
+            raise YasakaniError("--front-device needs --split-layer")
+        return None
+    front = getattr(args, "front_device", None)
+    back = getattr(args, "device", 0) or 0
+    if front is None or front == back:
+        raise YasakaniError("--split-layer needs --front-device with a GPU other than --device")
+    if str(getattr(args, "host_expert_layers", "off")) == "auto":
+        raise YasakaniError("--split-layer does not support --host-expert-layers auto; give a number")
+    gpu = next((g for g in det.gpus if g.index == front), None)
+    if gpu is None:
+        raise YasakaniError("--front-device %d: no such GPU" % front)
+    return gpu
+
+
+def split_cuda_ordinals(det, args, environ=None) -> tuple:
+    """``(device, front device)`` as CUDA ordinals.  CUDA sorts the GPUs by speed, nvidia-smi by PCI bus, so both are made
+    visible by UUID in a fixed order; a CUDA_VISIBLE_DEVICES of the user is kept and the numbers are taken as they are."""
+    env = os.environ if environ is None else environ
+    front = split_front_gpu(det, args)
+    back_index = getattr(args, "device", 0) or 0
+    back = next((g for g in det.gpus if g.index == back_index), None)
+    uuids = [str(getattr(g, "uuid", "") or "") for g in (front, back)]
+    if "CUDA_VISIBLE_DEVICES" in env or not all(uuids):
+        return back_index, front.index
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(uuids)
+    return 1, 0
+
+
 def plan(info: dict, args, det=None):
     from . import qwen4_gpu_plan as qplan
 
@@ -438,6 +470,13 @@ def plan(info: dict, args, det=None):
     g = det.worst()
     vram_total = g.total_mib if g is not None else None
     vram_free = g.free_mib if g is not None else None
+    front_gpu = split_front_gpu(det, args)
+    if front_gpu is not None:
+        # One pool for the estimate; which card holds what follows from --split-layer, and the load fails if a part is too large.
+        back_gpu = next((x for x in det.gpus if x.index == (getattr(args, "device", 0) or 0)), g)
+        vram_total = back_gpu.total_mib + front_gpu.total_mib
+        if back_gpu.free_mib is not None and front_gpu.free_mib is not None:
+            vram_free = back_gpu.free_mib + front_gpu.free_mib
     weights: Optional[Path] = info["weights"]
     weights_bytes = weights.stat().st_size if (weights is not None and weights.is_file()) else None
     avail_ple = [p.name for p in info["ple_by_suffix"].values()] or None
@@ -477,7 +516,7 @@ def plan(info: dict, args, det=None):
         vision=_plan_vision_key(info),
         vision_auto_unload=True,
         available_ple_files=avail_ple,
-        gpu=g,
+        gpu=None if front_gpu is not None else g,
         loop_passes=loop_passes,
         weights_path=weights,
         host_expert_layers=host_request,
@@ -543,6 +582,13 @@ def open_stack(args, *, warm: bool = True):
     if not info["ple_by_suffix"]:
         raise YasakaniError("Qwen4 model folder %s is missing a PLE sidecar (.ple8 or .ple4)" % root)
 
+    split_layer = int(getattr(args, "split_layer", None) or 0)
+    if split_layer:
+        if loop_passes > 1:
+            raise YasakaniError("--split-layer does not support --loop")
+        if info["vision"] is not None:
+            h.say("vision:  off (not supported with --split-layer)")
+            info["vision"] = info["vision_fallback"] = info["vision_vk"] = None
     cur_plan, cur_ple_mode, _, det = _resolve("_qwen4_plan", plan)(info, args)
     args.gpu_detected = det
     cur_draft_policy = _resolve("_qwen4_draft_policy", draft_policy)(args)
@@ -573,6 +619,8 @@ def open_stack(args, *, warm: bool = True):
     else:
         steer_specs = c.steer_specs_from_args(args)
         if steer_specs:
+            if split_layer:
+                raise YasakaniError("--split-layer does not support --steer")
             c.validate_steer_specs(steer_specs)
             if not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
                 raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
@@ -610,7 +658,14 @@ def open_stack(args, *, warm: bool = True):
     note = h.gpus_mod.untested_note(det)
     if note:
         h.say(note)
-    device = h.visible_gpu(det, getattr(args, "device", 0) or 0)
+    split_kw = {}
+    if split_layer:
+        device, front_device = split_cuda_ordinals(det, args)
+        split_kw = dict(pp_split=split_layer, pp_front_device=front_device)
+        h.say("gpus:    layers 0..%d on GPU %d, the others, the head and the drafter on GPU %d" % (
+            split_layer - 1, args.front_device, getattr(args, "device", 0) or 0))
+    else:
+        device = h.visible_gpu(det, getattr(args, "device", 0) or 0)
     h.say(cur_plan.summary())
     for line in cur_plan.notes:
         h.say(line)
@@ -679,6 +734,7 @@ def open_stack(args, *, warm: bool = True):
                         draft_mode=cur_plan.draft_mode_code,
                         use_graph=True,
                         dll=q4_dll,
+                        **split_kw,
                     )
                 break
             except Qwen4Error as ex:

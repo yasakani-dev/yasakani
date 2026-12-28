@@ -82,7 +82,9 @@ typedef enum yskn_q4_draft_mode {
 /* Opaque engine handle. Single-request serialized; `yskn_q4_cancel` is thread-safe. */
 typedef struct yskn_q4_engine yskn_q4_engine;
 
-/* Engine creation parameters (naturally 8-byte aligned, zero implicit padding, 56 bytes). */
+/* Engine creation parameters (naturally 8-byte aligned, zero implicit padding, 64 bytes).
+ * Callers built against the first 56 bytes stay valid: the pp_ fields are read only when struct_size covers them. */
+#define YSKN_Q4_CREATE_PARAMS_SIZE_V1 56u
 typedef struct yskn_q4_create_params {
   uint32_t    struct_size; /* Must be sizeof(yskn_q4_create_params) */
   int32_t     flags;       /* Reserved bitmask (0) */
@@ -95,6 +97,8 @@ typedef struct yskn_q4_create_params {
   int32_t     ple_mode;    /* yskn_q4_ple_mode (0 = auto, 1 = FP8 pinned, 2 = Q4 pinned, 3 = mmap) */
   int32_t     draft_mode;  /* yskn_q4_draft_mode (0 = none, 1 = DFlash2, 2 = MTP) */
   int32_t     use_graph;   /* 1 = enable CUDA Graph for T=1 decode, 0 = eager */
+  int32_t     pp_split_layer;  /* 0 = one GPU; N = layers 0..N-1 on pp_front_device, the rest and the head on device */
+  int32_t     pp_front_device; /* CUDA ordinal of the front GPU (read only when pp_split_layer > 0) */
 } yskn_q4_create_params;
 
 /* Per-layer hidden checksum matching `yskn_q4::LayerChecksum` (28 bytes). */

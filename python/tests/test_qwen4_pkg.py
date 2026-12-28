@@ -1159,7 +1159,7 @@ class TestCAbiAndNativeWrapper(unittest.TestCase):
         self.assertEqual(C.sizeof(qnat.Qwen4DraftOut), 16)
         self.assertEqual(C.sizeof(qnat.Qwen4Info), 64)
         if C.sizeof(C.c_void_p) == 8:
-            self.assertEqual(C.sizeof(qnat.Qwen4CreateParams), 56)
+            self.assertEqual(C.sizeof(qnat.Qwen4CreateParams), 64)
 
     def test_full_ctypes_lifecycle_rotg4_and_bf16(self):
         mock = MockQwen4CDll(script=[100, 200, 300, qtok.IM_END_ID])

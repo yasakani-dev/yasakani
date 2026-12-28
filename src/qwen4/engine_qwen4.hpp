@@ -1595,11 +1595,27 @@ struct SpecRoundResult {
 
 struct LogitTile;
 
+// Layer split over two GPUs (PP=2).  The engine the caller holds is the back stage: layers [split_layer, L), the final
+// hyper-connection, the head, the drafter and all host-side state.  It owns the front stage (embedding, PLE, layers
+// [0, split_layer)) on `front_device`; the FP32 residual crosses through pinned host memory.  split_layer = 0: one GPU.
+struct Q4PpConfig {
+  int split_layer = 0;
+  int front_device = -1;
+  bool is_front = false;  // set by the back stage when it builds its front stage
+};
+
+// Test hook: YSKN_Q4_PP_SAME_GPU=1 allows both stages on one GPU.  Same kernels, same device, so the output must then be
+// bit-identical to the engine without a split; this checks the hand-over apart from differences between GPU generations.
+inline bool q4_pp_same_gpu_allowed() {
+  const char* v = std::getenv("YSKN_Q4_PP_SAME_GPU");
+  return v && v[0] == '1' && !v[1];
+}
+
 class EngineQwen4 {
  public:
   EngineQwen4(const std::string& yq4_path, const std::string& ple_path,
               int max_ctx, bool use_rotg4 = true, const std::string& dflash2_path = "",
-              int ple_mode_req = 0);
+              int ple_mode_req = 0, const Q4PpConfig& pp = Q4PpConfig{});
   ~EngineQwen4();
 
   EngineQwen4(const EngineQwen4&) = delete;
@@ -1700,19 +1716,21 @@ class EngineQwen4 {
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
   bool is_lnord() const { return has_lnord_; }
-  int ple_mode() const { return ple_is_mmap_ ? 3 : (ple_meta_.is_ple4 ? 2 : 1); }  // 1=FP8 pinned, 2=Q4 pinned, 3=mmap
+  int pp_split_layer() const { return front_ ? stage_begin_ : 0; }
+  int ple_mode() const { return front_ ? front_->ple_mode() : ple_is_mmap_ ? 3 : (ple_meta_.is_ple4 ? 2 : 1); }  // 1=FP8 pinned, 2=Q4 pinned, 3=mmap
   bool has_loop() const { return loop_.on; }
   int loop_passes() const { return loop_.on ? loop_.cfg.num_passes : 1; }
   float loop_omega() const { return loop_.on ? loop_.cfg.cd_omega : 0.0f; }
   void set_loop_omega(float omega);
   const Q4LoopConfig& loop_config() const { return loop_.cfg; }
   int64_t kv_bytes_per_tok() const {
-    const int64_t nq = (n_qsa_total_ > 0) ? int64_t(n_qsa_total_) : 10LL;
+    const int n_qsa = n_qsa_total_ + (front_ ? front_->n_qsa_total_ : 0);
+    const int64_t nq = (n_qsa > 0) ? int64_t(n_qsa) : 10LL;
     return nq * (use_rotg4_ ? 576LL : 2112LL);
   }
   size_t vram_bytes() const {
     return vram_alloc_ + kv_mapped_bytes() + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
-           loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes()
+           loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes() + (front_ ? front_->vram_bytes() : 0u)
 #if defined(YSKN_HIP_RDNA4)
            + head_screen_.vram_bytes()
 #endif
@@ -1723,7 +1741,7 @@ class EngineQwen4 {
     const size_t extra_gdn_bytes = extra_gdn * (32ull * 128 * 128 + 8192ull * 3) * sizeof(float);
     return 64536576ULL + extra_gdn_bytes;
   }
-  size_t host_ple_bytes() const { return host_ple_bytes_; }
+  size_t host_ple_bytes() const { return host_ple_bytes_ + (front_ ? front_->host_ple_bytes_ : 0u); }
   int sm_major() const { return sm_major_; }
   int sm_minor() const { return sm_minor_; }
   size_t max_smem_per_block() const { return max_smem_per_block_; }
@@ -1775,6 +1793,16 @@ class EngineQwen4 {
                       bool allow_sh_overlap = true,
                       bool prefill_qsa = false);
   Q4QsaRingSnapshot qsa_ring_snapshot(size_t qsa_idx) const;
+  Q4Weight upload_embed_host(const Yqk4Container& c);
+  // PP=2 (no-ops without a front stage).  host_ids = nullptr takes the ids from d_ids_ (tokens the drafter just wrote).
+  void pp_init(int split_layer);
+  void pp_front_pass(int T, const int32_t* host_ids, int gcap, bool sparse_now, bool verify_m8, bool use_graph,
+                     bool prefill_qsa, std::vector<LayerChecksum>* out_chk);
+  void pp_front_commit(int n_commit, bool use_graph);
+  void pp_reject(const char* what) const;
+  void stage_forward(int T, int gcap, bool sparse_now, bool verify_m8, bool use_graph, bool prefill_qsa,
+                     std::vector<LayerChecksum>* out_chk);
+  cudaError_t sync_stage_streams() const noexcept;
   void ensure_verify_buffers();
   void verify_stage_m8_impl(const int32_t* tokens, int32_t n,
                             float* logits_out, int32_t* argmax_out,
@@ -1830,6 +1858,18 @@ class EngineQwen4 {
   bool capture_checkpoint_to_slot(int slot_idx) noexcept;
   void capture_prompt_boundary_checkpoint() noexcept;
   void maybe_capture_rolling_checkpoint() noexcept;
+
+  int device_ = 0;
+  int unfused_layer_ = -1;  // test hook YSKN_Q4_TEST_UNFUSED_LAYER: see forward_tokens
+  int stage_begin_ = 0, stage_end_ = 0;           // the layers this engine runs: [stage_begin_, stage_end_)
+  bool stage_first_ = true, stage_last_ = true;   // owns embedding + PLE / owns final HC + head
+  std::unique_ptr<EngineQwen4> front_;
+  float* h_pp_H_ = nullptr;                       // [kTmax, hc, H] pinned, the residual between the stages
+  int32_t* h_pp_ids_ = nullptr;                   // [kVerMaxT] pinned, drafted ids on their way to the front stage
+  cudaEvent_t ev_pp_ids_ = nullptr;               // back: drafted ids are in h_pp_ids_
+  cudaEvent_t ev_pp_out_ = nullptr;               // front: the residual is in h_pp_H_
+  cudaEvent_t ev_pp_in_ = nullptr;                // back: h_pp_H_ was read and may be overwritten
+  cudaEvent_t ev_pp_chunk_[2] = {nullptr, nullptr};  // back: end of the last two prefill chunks (overlapped prefill)
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;

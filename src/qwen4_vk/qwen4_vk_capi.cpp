@@ -84,7 +84,8 @@ extern "C" {
 
 YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) {
   clear_err();
-  if (!params || params->struct_size < sizeof(yskn_q4_create_params)) {
+  if (!params || params->struct_size < YSKN_Q4_CREATE_PARAMS_SIZE_V1 ||
+      (params->struct_size >= sizeof(yskn_q4_create_params) && params->pp_split_layer != 0)) {  // one GPU only
     set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_create_params or struct_size");
     return nullptr;
   }

@@ -76,7 +76,7 @@ extern "C" {
 
 YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) {
   clear_err();
-  if (!params || params->struct_size < sizeof(yskn_q4_create_params)) {
+  if (!params || params->struct_size < YSKN_Q4_CREATE_PARAMS_SIZE_V1) {
     set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_create_params or struct_size");
     return nullptr;
   }
@@ -92,6 +92,16 @@ YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) 
       (params->draft_mode == YSKN_Q4_DRAFT_DFLASH2 || params->draft_mode == YSKN_Q4_DRAFT_NONE)) {
     draft_path = params->draft_path;
   }
+  yskn_q4::Q4PpConfig pp;
+  if (params->struct_size >= sizeof(yskn_q4_create_params) && params->pp_split_layer != 0) {
+    pp.split_layer = params->pp_split_layer;
+    pp.front_device = params->pp_front_device;
+    if (pp.split_layer < 0 || pp.front_device < 0 ||
+        (pp.front_device == dev && !yskn_q4::q4_pp_same_gpu_allowed())) {
+      set_err(YSKN_Q4_ERR_INVALID_ARG, "A layer split needs pp_split_layer > 0 and a pp_front_device other than device");
+      return nullptr;
+    }
+  }
 
   try {
     cudaError_t ce = cudaSetDevice(dev);
@@ -102,7 +112,7 @@ YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) 
     auto handle = std::make_unique<yskn_q4_engine>();
     handle->device = dev;
     handle->eng = std::make_unique<yskn_q4::EngineQwen4>(
-        params->yq4_path, params->ple_path, max_ctx, use_rotg4, draft_path, params->ple_mode);
+        params->yq4_path, params->ple_path, max_ctx, use_rotg4, draft_path, params->ple_mode, pp);
     handle->default_use_graph = (params->use_graph && handle->eng->graph_allowed()) ? 1 : 0;
     return handle.release();
   } catch (const std::exception& ex) {
@@ -529,10 +539,10 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
   return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
 #elif defined(YSKN_FORCE_AMD_SIM_PATH)
   return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
-         "prefill_hidden=1;prefill_pointer=1";
+         "prefill_hidden=1;prefill_pointer=1;pp2=1";
 #elif defined(YSKN_FORCE_SM70_PATH)
   return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
-         "prefill_hidden=1;prefill_pointer=1";
+         "prefill_hidden=1;prefill_pointer=1;pp2=1";
 #else
   static const std::string info = []() -> std::string {
 #ifdef CUDART_VERSION
@@ -576,7 +586,7 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
            ";sm=" + sm_str +
            ";pdl=" + (has_pdl ? "1" : "0") +
            ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
-           "prefill_hidden=1;prefill_pointer=1";
+           "prefill_hidden=1;prefill_pointer=1;pp2=1";
   }();
   return info.c_str();
 #endif
