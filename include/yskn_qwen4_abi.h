@@ -82,7 +82,9 @@ typedef enum yskn_q4_draft_mode {
 /* Opaque engine handle. Single-request serialized; `yskn_q4_cancel` is thread-safe. */
 typedef struct yskn_q4_engine yskn_q4_engine;
 
-/* Engine creation parameters (naturally 8-byte aligned, zero implicit padding, 56 bytes). */
+/* Engine creation parameters (naturally 8-byte aligned, zero implicit padding, 64 bytes).
+ * Callers built against the first 56 bytes stay valid: the pp_ fields are read only when struct_size covers them. */
+#define YSKN_Q4_CREATE_PARAMS_SIZE_V1 56u
 typedef struct yskn_q4_create_params {
   uint32_t    struct_size; /* Must be sizeof(yskn_q4_create_params) */
   int32_t     flags;       /* Reserved bitmask (0) */
@@ -95,6 +97,8 @@ typedef struct yskn_q4_create_params {
   int32_t     ple_mode;    /* yskn_q4_ple_mode (0 = auto, 1 = FP8 pinned, 2 = Q4 pinned, 3 = mmap) */
   int32_t     draft_mode;  /* yskn_q4_draft_mode (0 = none, 1 = DFlash2, 2 = MTP) */
   int32_t     use_graph;   /* 1 = enable CUDA Graph for T=1 decode, 0 = eager */
+  int32_t     pp_split_layer;  /* 0 = one GPU; N = layers 0..N-1 on pp_front_device, the rest and the head on device */
+  int32_t     pp_front_device; /* CUDA ordinal of the front GPU (read only when pp_split_layer > 0) */
 } yskn_q4_create_params;
 
 /* Per-layer hidden checksum matching `yskn_q4::LayerChecksum` (28 bytes). */
@@ -194,6 +198,32 @@ YSKN_Q4_API int32_t         yskn_q4_step_draft(yskn_q4_engine* e,
                                                int32_t* out_tokens,
                                                int32_t max_out,
                                                yskn_q4_draft_out* out_info);
+
+/* Two conversations on one engine (CUDA, two-GPU layer split only).  `slots_open(2)` adds the device state of a second
+   conversation of `max_ctx` tokens.  Every other call works on the live conversation, chosen with `slot_select`.
+   A `step_draft` in three parts lets the two GPUs work on different conversations:
+   - round_begin: draft and front GPU.  `*out_begun = 0`: nothing was queued, call `step_draft` for this round.
+   - round_back:  back GPU.  Refused while the other conversation is between round_back and round_end.
+   - round_end:   waits, accepts, commits; the results are those of `step_draft`.
+   Calls on one engine must not overlap in time.  Order that keeps both GPUs busy:
+   end(a) begin(a) back(b) end(b) begin(b) back(a) ... */
+YSKN_Q4_API int32_t         yskn_q4_slots_open(yskn_q4_engine* e, int32_t n_slots);
+YSKN_Q4_API int32_t         yskn_q4_slot_select(yskn_q4_engine* e, int32_t slot);
+/* While a hook is set, `prefill_part` calls it twice per chunk so that the other conversation can go on.  phase 0: end and begin a
+   round of the other conversation.  phase 1 (not after the last chunk): call round_back for it.
+   The hook returns 0: go on, 1: cancel this prefill, 2: pause it (only with prefill_part).  rows: the largest chunk meanwhile
+   (0: 512); the hook may call set_chunk_hook to change it.  `hook = NULL` removes it. */
+typedef int32_t (*yskn_q4_chunk_hook)(void* user, int32_t phase);
+YSKN_Q4_API int32_t         yskn_q4_set_chunk_hook(yskn_q4_engine* e, yskn_q4_chunk_hook hook, void* user, int32_t rows);
+/* `prefill` that a hook can pause at a chunk: `*out_fed` tokens were read, and a call with `resume = 1` and the other tokens goes
+   on; in between the other conversation can do anything.  `*out_next_tok` is -1 after a pause. */
+YSKN_Q4_API int32_t         yskn_q4_prefill_part(yskn_q4_engine* e, int32_t slot, const int32_t* ids, int32_t n_ids,
+                                                 int32_t resume, int32_t* out_fed, int32_t* out_next_tok);
+YSKN_Q4_API int32_t         yskn_q4_round_begin(yskn_q4_engine* e, int32_t slot, int32_t frontier_tok, int32_t max_draft,
+                                                int32_t max_out, int32_t* out_begun);
+YSKN_Q4_API int32_t         yskn_q4_round_back(yskn_q4_engine* e, int32_t slot);
+YSKN_Q4_API int32_t         yskn_q4_round_end(yskn_q4_engine* e, int32_t slot, const int32_t* stop_ids, int32_t n_stop_ids,
+                                              int32_t* out_tokens, int32_t max_out, yskn_q4_draft_out* out_info);
 
 /* Copy the current frontier's FP32 vocabulary logits `[vocab_size]` into `out_logits`.
    On CUDA/HIP, if the current state has no logits (e.g. after reset or rollback), returns

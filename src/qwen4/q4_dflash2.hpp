@@ -159,6 +159,19 @@ class Q4DFlash2 {
   size_t vram_bytes() const { return vram_bytes_; }
   cudaStream_t stream() const { return st_; }
 
+  // What belongs to one conversation: the KV rings, their position and the graphs with these addresses.  The weights and the
+  // scratch are shared, so only one conversation at a time may be between its verify pass and its commit.
+  struct Conv {
+    std::array<uint16_t*, kLayers> rk{}, rv{};
+    int kv_pos = 0;
+    cudaGraphExec_t backbone_graph = nullptr, draft_graph = nullptr;
+    std::array<cudaGraphExec_t, 9> commit_graphs{};  // they hold the addresses of rk and rv
+    const void *lmhead_data = nullptr, *prev_ptr = nullptr, *pos_ptr = nullptr, *out_ptr = nullptr;
+    int lmhead_dtype = -1;
+  };
+  void alloc_conv(Conv& c);     // zeroed rings; freed with the drafter
+  void swap_conv(Conv& c) noexcept;
+
   const float* d_ctx_h() const { return d_ctx_h_; }
   const float* d_h_block() const { return d_h_; }
   const float* d_hf() const { return d_hf_; }

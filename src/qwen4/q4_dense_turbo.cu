@@ -119,7 +119,9 @@ void Q4DenseTurboWorkspace::free_all() {
 namespace {
 
 int dt_sm_count() {
-  static int cached = 0;
+  static std::atomic<int> per_device[kQ4MaxDevices] = {};
+  const int slot = q4_current_device_slot();
+  int cached = per_device[slot].load(std::memory_order_relaxed);
   if (cached <= 0) {
     int dev = 0;
     (void)cudaGetDevice(&dev);
@@ -129,6 +131,7 @@ int dt_sm_count() {
     } else {
       cached = 170;
     }
+    per_device[slot].store(cached, std::memory_order_relaxed);
   }
   return cached;
 }

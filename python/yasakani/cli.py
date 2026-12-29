@@ -250,6 +250,11 @@ def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) 
                             "auto: 2 more layers in host RAM, their VRAM holds the cache (same VRAM); S: slots (16..65536, "
                             "covered by more host layers under --host-expert-layers auto); off (default). "
                             "YSKN_Q4_EXPERT_CACHE_SLOTS takes precedence")
+        g.add_argument("--split-layer", type=int, default=None, metavar="N",
+                       help="run the model on two GPUs: layers 0..N-1 on --front-device, the others, the head and the drafter on "
+                            "--device (N up to 20 with DFlash2; no --loop, --steer, image input or --host-expert-layers auto)")
+        g.add_argument("--front-device", type=int, default=None, metavar="G",
+                       help="the GPU of the first layers with --split-layer, numbered as --device")
     g.add_argument("--vram-budget-mib", type=_vram_budget_mib_arg, default=None, metavar="M",
                    help="plan Qwen4 with at most M MiB free VRAM (0 disables; 2048..1048576). "
                         "Default: $YASAKANI_VRAM_BUDGET_MIB or 0; the CLI option takes precedence")

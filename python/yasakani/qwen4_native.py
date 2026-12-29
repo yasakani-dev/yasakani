@@ -243,6 +243,8 @@ class Qwen4CreateParams(C.Structure):
         ("ple_mode", C.c_int32),
         ("draft_mode", C.c_int32),
         ("use_graph", C.c_int32),
+        ("pp_split_layer", C.c_int32),
+        ("pp_front_device", C.c_int32),
     ]
 
 
@@ -922,8 +924,19 @@ class Qwen4Engine:
         flags: int = 0,
         dll: Optional[str | os.PathLike[str]] = None,
         lib: Optional[Qwen4NativeLib] = None,
+        pp_split: int = 0,
+        pp_front_device: Optional[int] = None,
     ):
+        """``pp_split=N`` runs layers 0..N-1 on ``pp_front_device`` and the rest on ``device`` (two GPUs)."""
         self.lib = lib if lib is not None else Qwen4NativeLib(dll)
+        self.pp_split = int(pp_split)
+        if self.pp_split:
+            same_gpu_test = os.environ.get("YSKN_Q4_PP_SAME_GPU") == "1"
+            if pp_front_device is None or (int(pp_front_device) == int(device) and not same_gpu_test):
+                raise ValueError("pp_split needs a pp_front_device other than device")
+            # An older library accepts the longer struct and would silently load everything on one GPU.
+            if ";pp2=1" not in self.lib.build_info():
+                raise Qwen4Error("this Qwen4 engine library does not support a two-GPU layer split")
         self._f = self.lib.fn
         self._lock = threading.RLock()
         self._cancelled = False
@@ -967,6 +980,8 @@ class Qwen4Engine:
             ple_mode=int(ple_code),
             draft_mode=int(draft_code),
             use_graph=1 if use_graph else 0,
+            pp_split_layer=self.pp_split,
+            pp_front_device=int(pp_front_device) if self.pp_split else 0,
         )
         handle = self._f["yskn_q4_create"](C.byref(params))
         if not handle:

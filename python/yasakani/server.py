@@ -42,7 +42,7 @@ import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 import numpy as np
 
@@ -143,6 +143,7 @@ class ServerMetrics:
         self.requests_total = 0
         self.requests_error_total = 0
         self.requests_inflight = 0
+        self.places = 1                                      # requests that can run at once (serve --parallel)
         self.prompt_tokens_total = 0
         self.cached_tokens_total = 0
         self.completion_tokens_total = 0
@@ -452,6 +453,7 @@ class ApiState:
         self.runner: Optional[ChatRunner] = None          # None while the model loads
         self.gen_lock = threading.Lock()
         self.version = ""
+        self.pool: Optional[SlotPool] = None                # serve --parallel 2 with Qwen4 on two GPUs; None: gen_lock
         self.sched = None                                   # serve --parallel N (N >= 2): the scheduler (yasakani.sched); None: gen_lock
         self.image_lock = threading.Lock()                  # with the scheduler: images are read and encoded one request at a time
         self.metrics = ServerMetrics()
@@ -459,6 +461,65 @@ class ApiState:
         self.prefix_cache = PrefixCacheIndex(getattr(cfg, "prefix_cache_mb", DEFAULT_PREFIX_CACHE_MB))
         self.response_store = responses.ResponseStore()
         self.extensions: ExtensionRegistry = extensions if extensions is not None else default_extension_registry()
+
+
+class SlotPool:
+    """The places of ``serve --parallel 2`` on an engine that holds two conversations (:mod:`yasakani.qwen4_slots`): one runner per
+    place, first come, first served.  A request takes the free place whose conversation it goes on with; else an empty one, else
+    the one used longest ago."""
+
+    def __init__(self, runners: Sequence[Any], status: Optional[Callable[[], dict]] = None):
+        self.runners = list(runners)
+        self.engine_status = status
+        self._cv = threading.Condition()
+        self._queue: collections.deque = collections.deque()
+        self._free = list(self.runners)                     # used longest ago first
+        self._places = len(self.runners)                    # not promised to a request yet
+
+    def enter(self, gone: Callable[[], bool], poll_s: float = 0.5) -> bool:
+        """Wait for a place.  True: :meth:`leave` must follow.  False: ``gone()`` was true."""
+        me = object()
+        with self._cv:
+            self._queue.append(me)
+            try:
+                while self._queue[0] is not me or self._places == 0:
+                    self._cv.wait(poll_s)
+                    if (self._queue[0] is not me or self._places == 0) and gone():
+                        return False
+                self._places -= 1
+                return True
+            finally:
+                self._queue.remove(me)
+                self._cv.notify_all()
+
+    def pick(self, prompt_ids: Any) -> Any:
+        """The runner for a prompt; the caller has entered."""
+        with self._cv:
+            best, best_key = None, None
+            for age, runner in enumerate(self._free):
+                held = len(getattr(runner.engine, "_fed_ids", ()))
+                same = runner.engine.common_prefix(prompt_ids) if held else 0
+                goes_on = held > 0 and 2 * same >= held
+                key = (goes_on, same if goes_on else 0, held == 0, -age)
+                if best_key is None or key > best_key:
+                    best, best_key = runner, key
+            self._free.remove(best)
+            return best
+
+    def leave(self, runner: Any) -> None:
+        with self._cv:
+            if runner is not None:
+                self._free.append(runner)
+            self._places += 1
+            self._cv.notify_all()
+
+    def status(self) -> dict:
+        with self._cv:
+            n = len(self.runners)
+            out = dict(parallel=n, slots_busy=n - self._places, slots_idle=self._places, queued=len(self._queue))
+        if self.engine_status is not None:
+            out["engine"] = self.engine_status()
+        return out
 
 
 class SingleServer(ThreadingHTTPServer):
@@ -1104,6 +1165,8 @@ def make_handler(state: ApiState):
                     q4cache = getattr(getattr(state.runner, "engine", None), "conv_cache", None) if sched is None else None
                     if q4cache is not None:                        # Qwen4 --conv-cache-mib (one request at a time)
                         body["conv_cache"] = q4cache.status()
+                    if state.pool is not None:
+                        body.update(state.pool.status())
                     if sched is not None:                          # --parallel N: the context above is that of every request
                         st = sched.status()
                         body.update(parallel=st["parallel"], slots_busy=st["slots_busy"], slots_idle=st["slots_idle"], queued=st["queued"])
@@ -1254,6 +1317,8 @@ def make_handler(state: ApiState):
         def _chat(self, runner: ChatRunner, body: dict, params: ChatParams, resp_ctx=None, anthropic_opts=None) -> bool:
             if state.sched is not None:
                 return self._chat_parallel(runner, body, params, resp_ctx=resp_ctx, anthropic_opts=anthropic_opts)
+            if state.pool is not None:
+                return self._chat_pool(runner, body, params, resp_ctx=resp_ctx, anthropic_opts=anthropic_opts)
             # One request at a time.  With image input, prepare_checked also reads and encodes the images on the CPU, inside this
             # lock: while an image is encoded (about 15 s at the default limit of 1,024 image tokens on a 16-core CPU) no other
             # request is served and nothing is sent to this client yet.
@@ -1274,6 +1339,34 @@ def make_handler(state: ApiState):
                     self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
                     return False
                 return self._reply(runner, body, params, prepared, resp_ctx=resp_ctx, anthropic_opts=anthropic_opts)
+
+        def _chat_pool(self, runner: ChatRunner, body: dict, params: ChatParams, resp_ctx=None, anthropic_opts=None) -> bool:
+            """Two conversations on one engine: like the gen_lock path of :meth:`_chat`, with a place of its own instead of the lock."""
+            if not state.pool.enter(self._client_gone):
+                self.close_connection = True
+                self._rl_note("client_gone")
+                return False
+            mine = None
+            try:
+                if getattr(self, "_rl", None) is not None:
+                    self._rl.locked()
+                if self._client_gone():
+                    self.close_connection = True
+                    self._rl_note("client_gone")
+                    return False
+                try:
+                    prepared = runner.prepare_checked(params)
+                except RequestError as ex:
+                    self._rl_note("rejected")
+                    self._error(400, str(ex), err_code=getattr(ex, "code", None))
+                    return False
+                except Exception as ex:                          # noqa: BLE001
+                    self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
+                    return False
+                mine = state.pool.pick(prepared[0])
+                return self._reply(mine, body, params, prepared, resp_ctx=resp_ctx, anthropic_opts=anthropic_opts)
+            finally:
+                state.pool.leave(mine)
 
         def _chat_parallel(self, runner: ChatRunner, body: dict, params: ChatParams, resp_ctx=None, anthropic_opts=None) -> bool:
             """--parallel N: the scheduler generates; the template, the tokens and the length check are made here, outside any lock

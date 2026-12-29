@@ -3072,6 +3072,35 @@ void Q4DFlash2::reset() {
   kv_pos_ = 0;
 }
 
+void Q4DFlash2::alloc_conv(Conv& c) {
+  for (int l = 0; l < kLayers; ++l) {
+    c.rk[l] = static_cast<uint16_t*>(alloc_gpu(kRingBytes));
+    c.rv[l] = static_cast<uint16_t*>(alloc_gpu(kRingBytes));
+    cuda_chk(cudaMemsetAsync(c.rk[l], 0, kRingBytes, st_), "zero rk");
+    cuda_chk(cudaMemsetAsync(c.rv[l], 0, kRingBytes, st_), "zero rv");
+  }
+  c.kv_pos = 0;
+}
+
+void Q4DFlash2::swap_conv(Conv& c) noexcept {
+  auto swap_ptr = [](const void*& a, auto*& b) {
+    const void* t = a;
+    a = b;
+    b = static_cast<std::remove_reference_t<decltype(b)>>(const_cast<void*>(t));
+  };
+  std::swap(rk_, c.rk);
+  std::swap(rv_, c.rv);
+  std::swap(kv_pos_, c.kv_pos);
+  std::swap(backbone_graph_, c.backbone_graph);
+  std::swap(draft_graph_, c.draft_graph);
+  std::swap(commit_graphs_, c.commit_graphs);
+  swap_ptr(c.lmhead_data, draft_graph_lmhead_data_);
+  swap_ptr(c.prev_ptr, draft_graph_prev_ptr_);
+  swap_ptr(c.pos_ptr, draft_graph_pos_ptr_);
+  swap_ptr(c.out_ptr, draft_graph_out_ptr_);
+  std::swap(draft_graph_lmhead_dtype_, c.lmhead_dtype);
+}
+
 int Q4DFlash2::tap_slot(int layer) const {
   for (int k = 0; k < 5; ++k) {
     if (cfg_.target_layer_ids[k] == layer) return k;

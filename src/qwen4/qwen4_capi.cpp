@@ -70,13 +70,25 @@ int32_t check_clef_input(yskn_q4_engine* e, const int32_t* ids, int32_t n, float
   return YSKN_Q4_OK;
 }
 
+template <class F>
+int32_t slot_call(yskn_q4_engine* e, F&& f) {
+  clear_err();
+  if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  try {
+    if (cudaSetDevice(e->device) != cudaSuccess) return set_err(YSKN_Q4_ERR_CUDA, "Cannot select the device");
+    return f(*e->eng);
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
 }  // namespace
 
 extern "C" {
 
 YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) {
   clear_err();
-  if (!params || params->struct_size < sizeof(yskn_q4_create_params)) {
+  if (!params || params->struct_size < YSKN_Q4_CREATE_PARAMS_SIZE_V1) {
     set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_create_params or struct_size");
     return nullptr;
   }
@@ -92,6 +104,16 @@ YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) 
       (params->draft_mode == YSKN_Q4_DRAFT_DFLASH2 || params->draft_mode == YSKN_Q4_DRAFT_NONE)) {
     draft_path = params->draft_path;
   }
+  yskn_q4::Q4PpConfig pp;
+  if (params->struct_size >= sizeof(yskn_q4_create_params) && params->pp_split_layer != 0) {
+    pp.split_layer = params->pp_split_layer;
+    pp.front_device = params->pp_front_device;
+    if (pp.split_layer < 0 || pp.front_device < 0 ||
+        (pp.front_device == dev && !yskn_q4::q4_pp_same_gpu_allowed())) {
+      set_err(YSKN_Q4_ERR_INVALID_ARG, "A layer split needs pp_split_layer > 0 and a pp_front_device other than device");
+      return nullptr;
+    }
+  }
 
   try {
     cudaError_t ce = cudaSetDevice(dev);
@@ -102,7 +124,7 @@ YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) 
     auto handle = std::make_unique<yskn_q4_engine>();
     handle->device = dev;
     handle->eng = std::make_unique<yskn_q4::EngineQwen4>(
-        params->yq4_path, params->ple_path, max_ctx, use_rotg4, draft_path, params->ple_mode);
+        params->yq4_path, params->ple_path, max_ctx, use_rotg4, draft_path, params->ple_mode, pp);
     handle->default_use_graph = (params->use_graph && handle->eng->graph_allowed()) ? 1 : 0;
     return handle.release();
   } catch (const std::exception& ex) {
@@ -234,6 +256,63 @@ YSKN_Q4_API int32_t yskn_q4_step_draft(yskn_q4_engine* e,
   } catch (const std::exception& ex) {
     return map_exception(ex);
   }
+}
+
+YSKN_Q4_API int32_t yskn_q4_slots_open(yskn_q4_engine* e, int32_t n_slots) {
+  return slot_call(e, [&](yskn_q4::EngineQwen4& g) { g.open_slots(n_slots); return YSKN_Q4_OK; });
+}
+
+YSKN_Q4_API int32_t yskn_q4_slot_select(yskn_q4_engine* e, int32_t slot) {
+  return slot_call(e, [&](yskn_q4::EngineQwen4& g) { g.select_slot(slot); return YSKN_Q4_OK; });
+}
+
+YSKN_Q4_API int32_t yskn_q4_set_chunk_hook(yskn_q4_engine* e, yskn_q4_chunk_hook hook, void* user, int32_t rows) {
+  return slot_call(e, [&](yskn_q4::EngineQwen4& g) -> int32_t {
+    if (rows < 0 || rows % 64) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid chunk: rows must be a multiple of 64");
+    g.set_chunk_hook(hook, user, rows);
+    return YSKN_Q4_OK;
+  });
+}
+
+YSKN_Q4_API int32_t yskn_q4_prefill_part(yskn_q4_engine* e, int32_t slot, const int32_t* ids, int32_t n_ids, int32_t resume,
+                                         int32_t* out_fed, int32_t* out_next_tok) {
+  return slot_call(e, [&](yskn_q4::EngineQwen4& g) -> int32_t {
+    if (!ids || n_ids <= 0 || !out_fed || !out_next_tok) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid prefill arguments");
+    g.select_slot(slot);
+    g.clear_cancel();
+    *out_next_tok = g.prefill_part(ids, n_ids, resume != 0);
+    *out_fed = g.prefill_fed();
+    return YSKN_Q4_OK;
+  });
+}
+
+YSKN_Q4_API int32_t yskn_q4_round_begin(yskn_q4_engine* e, int32_t slot, int32_t frontier_tok, int32_t max_draft,
+                                        int32_t max_out, int32_t* out_begun) {
+  return slot_call(e, [&](yskn_q4::EngineQwen4& g) -> int32_t {
+    if (!out_begun || max_out <= 0) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid round_begin arguments");
+    g.select_slot(slot);
+    *out_begun = g.begin_spec_round(frontier_tok, max_draft, max_out, e->default_use_graph != 0) ? 1 : 0;
+    return YSKN_Q4_OK;
+  });
+}
+
+YSKN_Q4_API int32_t yskn_q4_round_back(yskn_q4_engine* e, int32_t slot) {
+  return slot_call(e, [&](yskn_q4::EngineQwen4& g) { g.select_slot(slot); g.queue_back_round(); return YSKN_Q4_OK; });
+}
+
+YSKN_Q4_API int32_t yskn_q4_round_end(yskn_q4_engine* e, int32_t slot, const int32_t* stop_ids, int32_t n_stop_ids,
+                                      int32_t* out_tokens, int32_t max_out, yskn_q4_draft_out* out_info) {
+  return slot_call(e, [&](yskn_q4::EngineQwen4& g) -> int32_t {
+    if (!out_tokens || !out_info) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid round_end arguments");
+    g.select_slot(slot);
+    if (max_out < g.round_max_out()) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid round_end arguments: less room than round_begin was told");
+    const auto r = g.end_spec_round(stop_ids, std::max<int32_t>(0, n_stop_ids), out_tokens);
+    out_info->n_tokens = r.n_tokens;
+    out_info->n_drafted = r.n_drafted;
+    out_info->n_accepted = r.n_accepted;
+    out_info->stopped = r.stopped ? 1 : 0;
+    return YSKN_Q4_OK;
+  });
 }
 
 static int32_t frontier_logits_unavailable() {
@@ -529,10 +608,10 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
   return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
 #elif defined(YSKN_FORCE_AMD_SIM_PATH)
   return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
-         "prefill_hidden=1;prefill_pointer=1";
+         "prefill_hidden=1;prefill_pointer=1;pp2=1";
 #elif defined(YSKN_FORCE_SM70_PATH)
   return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
-         "prefill_hidden=1;prefill_pointer=1";
+         "prefill_hidden=1;prefill_pointer=1;pp2=1";
 #else
   static const std::string info = []() -> std::string {
 #ifdef CUDART_VERSION
@@ -576,7 +655,7 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
            ";sm=" + sm_str +
            ";pdl=" + (has_pdl ? "1" : "0") +
            ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
-           "prefill_hidden=1;prefill_pointer=1";
+           "prefill_hidden=1;prefill_pointer=1;pp2=1";
   }();
   return info.c_str();
 #endif

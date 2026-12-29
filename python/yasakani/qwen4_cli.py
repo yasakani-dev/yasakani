@@ -422,6 +422,38 @@ def loop_options(args, *, allow_env: bool = True):
 
 
 # ---- planning & stack open -------------------------------------------------------------------------------------------------------
+def split_front_gpu(det, args):
+    """The GPU of the first layers for ``--split-layer N --front-device G``; None without a split."""
+    if not getattr(args, "split_layer", None):
+        if getattr(args, "front_device", None) is not None:
+            raise YasakaniError("--front-device needs --split-layer")
+        return None
+    front = getattr(args, "front_device", None)
+    back = getattr(args, "device", 0) or 0
+    if front is None or front == back:
+        raise YasakaniError("--split-layer needs --front-device with a GPU other than --device")
+    if str(getattr(args, "host_expert_layers", "off")) == "auto":
+        raise YasakaniError("--split-layer does not support --host-expert-layers auto; give a number")
+    gpu = next((g for g in det.gpus if g.index == front), None)
+    if gpu is None:
+        raise YasakaniError("--front-device %d: no such GPU" % front)
+    return gpu
+
+
+def split_cuda_ordinals(det, args, environ=None) -> tuple:
+    """``(device, front device)`` as CUDA ordinals.  CUDA sorts the GPUs by speed, nvidia-smi by PCI bus, so both are made
+    visible by UUID in a fixed order; a CUDA_VISIBLE_DEVICES of the user is kept and the numbers are taken as they are."""
+    env = os.environ if environ is None else environ
+    front = split_front_gpu(det, args)
+    back_index = getattr(args, "device", 0) or 0
+    back = next((g for g in det.gpus if g.index == back_index), None)
+    uuids = [str(getattr(g, "uuid", "") or "") for g in (front, back)]
+    if "CUDA_VISIBLE_DEVICES" in env or not all(uuids):
+        return back_index, front.index
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(uuids)
+    return 1, 0
+
+
 def plan(info: dict, args, det=None):
     from . import qwen4_gpu_plan as qplan
 
@@ -438,6 +470,13 @@ def plan(info: dict, args, det=None):
     g = det.worst()
     vram_total = g.total_mib if g is not None else None
     vram_free = g.free_mib if g is not None else None
+    front_gpu = split_front_gpu(det, args)
+    if front_gpu is not None:
+        # One pool for the estimate; which card holds what follows from --split-layer, and the load fails if a part is too large.
+        back_gpu = next((x for x in det.gpus if x.index == (getattr(args, "device", 0) or 0)), g)
+        vram_total = back_gpu.total_mib + front_gpu.total_mib
+        if back_gpu.free_mib is not None and front_gpu.free_mib is not None:
+            vram_free = back_gpu.free_mib + front_gpu.free_mib
     weights: Optional[Path] = info["weights"]
     weights_bytes = weights.stat().st_size if (weights is not None and weights.is_file()) else None
     avail_ple = [p.name for p in info["ple_by_suffix"].values()] or None
@@ -477,7 +516,7 @@ def plan(info: dict, args, det=None):
         vision=_plan_vision_key(info),
         vision_auto_unload=True,
         available_ple_files=avail_ple,
-        gpu=g,
+        gpu=None if front_gpu is not None else g,
         loop_passes=loop_passes,
         weights_path=weights,
         host_expert_layers=host_request,
@@ -543,6 +582,13 @@ def open_stack(args, *, warm: bool = True):
     if not info["ple_by_suffix"]:
         raise YasakaniError("Qwen4 model folder %s is missing a PLE sidecar (.ple8 or .ple4)" % root)
 
+    split_layer = int(getattr(args, "split_layer", None) or 0)
+    if split_layer:
+        if loop_passes > 1:
+            raise YasakaniError("--split-layer does not support --loop")
+        if info["vision"] is not None:
+            h.say("vision:  off (not supported with --split-layer)")
+            info["vision"] = info["vision_fallback"] = info["vision_vk"] = None
     cur_plan, cur_ple_mode, _, det = _resolve("_qwen4_plan", plan)(info, args)
     args.gpu_detected = det
     cur_draft_policy = _resolve("_qwen4_draft_policy", draft_policy)(args)
@@ -573,6 +619,8 @@ def open_stack(args, *, warm: bool = True):
     else:
         steer_specs = c.steer_specs_from_args(args)
         if steer_specs:
+            if split_layer:
+                raise YasakaniError("--split-layer does not support --steer")
             c.validate_steer_specs(steer_specs)
             if not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
                 raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
@@ -610,7 +658,14 @@ def open_stack(args, *, warm: bool = True):
     note = h.gpus_mod.untested_note(det)
     if note:
         h.say(note)
-    device = h.visible_gpu(det, getattr(args, "device", 0) or 0)
+    split_kw = {}
+    if split_layer:
+        device, front_device = split_cuda_ordinals(det, args)
+        split_kw = dict(pp_split=split_layer, pp_front_device=front_device)
+        h.say("gpus:    layers 0..%d on GPU %d, the others, the head and the drafter on GPU %d" % (
+            split_layer - 1, args.front_device, getattr(args, "device", 0) or 0))
+    else:
+        device = h.visible_gpu(det, getattr(args, "device", 0) or 0)
     h.say(cur_plan.summary())
     for line in cur_plan.notes:
         h.say(line)
@@ -679,6 +734,7 @@ def open_stack(args, *, warm: bool = True):
                         draft_mode=cur_plan.draft_mode_code,
                         use_graph=True,
                         dll=q4_dll,
+                        **split_kw,
                     )
                 break
             except Qwen4Error as ex:
@@ -1042,8 +1098,7 @@ def cmd_serve(args) -> int:
     cli_common.validate_family_options("qwen4", "serve", args, say=h.say)
     _, prefix_cache_mb = cli_common.validate_serve_args(args)
     conv_cache_mib, conv_explicit = c._resolve_serve_conv_cache_mib(args)
-    if c._parallel_count(None, env=True) >= 2:
-        h.say("note: --parallel is not supported for Qwen4-35B-A3B yet: serving one request at a time")
+    parallel = c._parallel_count(None, env=True)
 
     default_seed = c._serve_default_seed(args)
     cfg = ServerConfig(
@@ -1092,14 +1147,53 @@ def cmd_serve(args) -> int:
         cli_common.emit_dump_config(payload)
         return 0
 
+    def _open_slots(state, eng, runner, fmt, li):
+        """Two conversations at once: (the group that closes the engine, the first runner), or (eng, runner) and why not."""
+        from . import qwen4_slots
+        from .qwen4_runner import Qwen4Runner
+        from .qwen4_tokenizer import committed_turns_enabled
+        from .server import SlotPool
+
+        why = ("only 2 requests at once are supported" if parallel != qwen4_slots.N_SLOTS
+               else "it needs --split-layer (two GPUs)" if not getattr(eng, "pp_split", 0)
+               else "--loop is on" if int(li.get("passes", 1)) > 1
+               else "image input is on" if getattr(runner, "vision", None) is not None
+               else "committed turns are on" if committed_turns_enabled()
+               else "this engine library cannot hold two conversations" if qwen4_slots.slot_functions(eng.lib) is None
+               else "")
+        if why:
+            h.say("note: YASAKANI_PARALLEL=%d is off for Qwen4-35B-A3B (%s): serving one request at a time" % (parallel, why))
+            return eng, runner
+        group = qwen4_slots.SlotGroup(eng)
+        try:
+            seed0 = int(getattr(args, "seed0", 1) or 1)
+            runners = [Qwen4Runner(e, fmt, seed0=seed0 + 1000003 * i, model_id=runner.model_id, draft_policy=runner.draft_policy)
+                       for i, e in enumerate(group.engines)]
+            if not args.no_warmup:
+                for r in runners:
+                    r.warmup()
+        except BaseException:
+            group.close()
+            raise
+        if group.attach_conv_cache(conv_cache_mib):
+            h.say("conversation cache: up to %d MiB of pinned host memory, shared by the two conversations" % conv_cache_mib)
+        state.pool = SlotPool(runners, status=group.status)
+        state.metrics.places = len(runners)
+        h.say("two requests at once: %d tokens of context each" % eng.max_ctx)
+        return group, runners[0]
+
     def _setup(_state, cur_cfg, base: str):
         info, eng, _fmt, runner, cur_plan = _resolve("_qwen4_open_stack", open_stack)(args, warm=not args.no_warmup)
         cur_cfg.model_id = info["model_id"]
         cur_cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
         li = getattr(args, "loop_info", None) or {}
-        note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
-        if note and (conv_explicit or getattr(eng, "conv_cache", None) is not None):
-            h.say(note)
+        serving = eng
+        if parallel >= 2:
+            serving, runner = _open_slots(_state, eng, runner, _fmt, li)
+        if serving is eng:
+            note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
+            if note and (conv_explicit or getattr(eng, "conv_cache", None) is not None):
+                h.say(note)
         qrun.configure_server_config(
             cur_cfg,
             loop_passes=int(li.get("passes", 1)),
@@ -1116,7 +1210,7 @@ def cmd_serve(args) -> int:
                 ", image input on" if getattr(runner, "vision", None) is not None else "",
             )
         ]
-        return eng, runner, None, ready
+        return serving, runner, None, ready
 
     return cli_common.run_serve(args, cfg, _setup, hooks=h, thread_name="yasakani-http")
 
