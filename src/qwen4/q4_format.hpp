@@ -87,6 +87,7 @@ struct MmapFile {
   void release_file_pages(size_t offset = 0, size_t len = 0) const noexcept {
     mapped_.release_file_pages(offset, len);
   }
+  void advise_normal() const noexcept { mapped_.advise_normal(); }
 
   const uint8_t* data() const noexcept { return base; }
   bool is_open() const noexcept { return base != nullptr; }

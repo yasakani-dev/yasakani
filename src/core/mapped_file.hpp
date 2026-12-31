@@ -207,6 +207,15 @@ class MappedFile {
     size_ = 0;
   }
 
+  /// Undo the sequential advice of `open`, which suits a file that is loaded once, for a mapping that stays in use. With it, each miss
+  /// of a random read brings megabytes that nobody uses, and Linux ignores the use of the pages when it chooses which ones to drop.
+  /// MADV_RANDOM would not do: Linux ignores the use of those pages too (`vma_has_recency`). No-op on Windows.
+  void advise_normal() const noexcept {
+#if !defined(_WIN32)
+    if (base_ && size_ > 0) (void)madvise(const_cast<uint8_t*>(base_), size_, MADV_NORMAL);
+#endif
+  }
+
   /// Evict `[offset, offset + len)` (or through EOF when `len == 0`) from process mapping & OS page cache.
   /// Prevents double residency on unified-memory / WSL2 systems; no-op on Windows.
   void release_file_pages(size_t offset = 0, size_t len = 0) const noexcept {

@@ -749,6 +749,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     }
     if (want_mmap) {
       ple_is_mmap_ = true;
+      ple_mmap_.advise_normal();  // stays in use: 16 hashed rows of 66 or 128 bytes per token
       ple_meta_.d_ple_fp8 = nullptr;
       const size_t f32_bytes = size_t(kTmax) * 2048ull * sizeof(float);
       const size_t f16_bytes = size_t(kTmax) * 2048ull * sizeof(uint16_t);
