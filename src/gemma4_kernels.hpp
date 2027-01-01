@@ -34,7 +34,8 @@ void launch_g4_qkv_gl_post(long long* aq, long long* ak, const float* us,
 void launch_g4_attn_sl(const uint16_t* q16, const uint16_t* kc, const uint16_t* vc,
                        const int* d_pos, const uint8_t* wk, int M,
                        float* pm, float* pl, float* pacc,
-                       const int8_t* sg_o_in, int8_t* qx, float* alpha, int lo, cudaStream_t st);
+                       const int8_t* sg_o_in, int8_t* qx, float* alpha, int lo, cudaStream_t st,
+                       const int* d_swa_skip = nullptr);
 
 void launch_g4_attn_gl(const uint16_t* q16,
                        const uint8_t* kp, const uint16_t* kps, const uint8_t* vp, const uint16_t* vps,

@@ -431,6 +431,15 @@ YSKN_Q4_API int32_t         yskn_q4_verify_batch_logits(yskn_q4_engine* eng,
                                                         int32_t* argmax_out,
                                                         float* top1_val_out);
 
+/* Opt-in Mindfall MongrelKV MHSP v1/v2 hybrid state hydration (GDN + QSA RotG4/BF16 + FP8 Indexer + PLE). */
+YSKN_Q4_API int32_t         yskn_q4_inject_mongrel_kv(yskn_q4_engine* e,
+                                                      const uint8_t* wire_bytes,
+                                                      size_t wire_len,
+                                                      int64_t pos_offset,
+                                                      int64_t captured_token_origin,
+                                                      int32_t* out_n_tokens);
+YSKN_Q4_API int32_t         yskn_q4_clear_mongrel_kv(yskn_q4_engine* e);
+
 #ifdef __cplusplus
 }
 #endif

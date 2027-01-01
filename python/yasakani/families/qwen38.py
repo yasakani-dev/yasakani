@@ -123,6 +123,7 @@ class LibYsknEngineAdapter:
         self._suppressed_cache_src: Any = None
         self._suppressed_set_cache: FrozenSet[int] = frozenset()
         self._suppressed_arr_cache: Optional[np.ndarray] = None
+        self._active_cache_salt: str = ""
 
     def wrap_peer(self, engine: Any) -> "LibYsknEngineAdapter":
         """Wrap a per-request engine handle (e.g. ``ScheduledEngine``) in a matching adapter."""
@@ -273,6 +274,13 @@ class LibYsknEngineAdapter:
     def truncate(self, pos: int) -> bool:
         return False
 
+    def clear_mongrel_kv(self) -> None:
+        fn = getattr(self._engine, "clear_mongrel_kv", None)
+        if callable(fn):
+            fn()
+        else:
+            self._engine.reset()
+
     # --- Batch-poll surface ---
     def generate_batch(
         self,
@@ -281,8 +289,34 @@ class LibYsknEngineAdapter:
         *,
         stop_ids: Optional[Sequence[int]],
         on_tokens: Optional[Callable[[np.ndarray], None]] = None,
+        mongrel_kv: Any = None,
+        cache_salt: str = "",
     ) -> BatchGenResult:
-        r = self._engine.generate(prompt_ids, int(max_new), stop_ids=stop_ids, on_tokens=on_tokens)
+        if mongrel_kv is not None:
+            gen_mk = getattr(self._engine, "generate_with_mongrel_kv", None)
+            if not callable(gen_mk):
+                raise RequestError("mongrel_kv: loaded engine does not support MongrelKV injection")
+            self._active_cache_salt = str(getattr(mongrel_kv, "cache_salt", cache_salt))
+            r = gen_mk(mongrel_kv, prompt_ids, int(max_new), stop_ids=stop_ids, on_tokens=on_tokens)
+            self._active_cache_salt = ""
+        else:
+            salt_changed = cache_salt != self._active_cache_salt
+            self._active_cache_salt = cache_salt
+            if cache_salt or salt_changed:
+                try:
+                    r = self._engine.generate(
+                        prompt_ids,
+                        int(max_new),
+                        stop_ids=stop_ids,
+                        on_tokens=on_tokens,
+                        cache_salt=cache_salt,
+                    )
+                except TypeError:
+                    if salt_changed and callable(getattr(self._engine, "reset", None)):
+                        self._engine.reset()
+                    r = self._engine.generate(prompt_ids, int(max_new), stop_ids=stop_ids, on_tokens=on_tokens)
+            else:
+                r = self._engine.generate(prompt_ids, int(max_new), stop_ids=stop_ids, on_tokens=on_tokens)
         finish_val = r.finish if r.finish in ("stop", "length", "cancelled") else "length"
         return BatchGenResult(
             ids=np.asarray(r.ids, dtype=np.int32),
@@ -297,8 +331,31 @@ class LibYsknEngineAdapter:
             stats=dict(getattr(r, "stats", None) or {}),
         )
 
-    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True, visual: Any = None) -> np.ndarray:
+    def prefill_logits(
+        self,
+        prompt_ids: np.ndarray,
+        *,
+        reset: bool = True,
+        visual: Any = None,
+        mongrel_kv: Any = None,
+        cache_salt: str = "",
+    ) -> np.ndarray:
         _ = visual
+        if mongrel_kv is not None:
+            self._active_cache_salt = str(getattr(mongrel_kv, "cache_salt", cache_salt))
+            try:
+                return self._engine.prefill_logits(
+                    prompt_ids, reset=reset, mongrel_kv=mongrel_kv, cache_salt=cache_salt
+                )
+            except TypeError:
+                return self._engine.prefill_logits(prompt_ids, reset=reset, mongrel_kv=mongrel_kv)
+        salt_changed = cache_salt != self._active_cache_salt
+        self._active_cache_salt = cache_salt
+        if cache_salt or salt_changed:
+            try:
+                return self._engine.prefill_logits(prompt_ids, reset=reset, cache_salt=cache_salt)
+            except TypeError:
+                return self._engine.prefill_logits(prompt_ids, reset=(reset or salt_changed))
         return self._engine.prefill_logits(prompt_ids, reset=reset)
 
     def step_logits(self, token_id: int) -> np.ndarray:

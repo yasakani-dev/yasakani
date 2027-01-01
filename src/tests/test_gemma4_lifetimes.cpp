@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 // Host ASan/LSan lifecycle & fault-injection test for EngineGemma4 (NO libcudart).
 #include "mock_cuda_runtime.hpp"
+#include "core/mongrelkv.hpp"
 #include "core/steer_hook.cuh"
 #include "devmem.hpp"
 #include "engine_gemma4.hpp"
@@ -18,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using yskn_mock_cuda::Fault;
@@ -30,6 +32,7 @@ using nlohmann::json;
 
 std::string g_last_err;
 const char* last_err_cb() { return g_last_err.c_str(); }
+const int* g_last_swa_skip_ptr = nullptr;
 
 struct G4Container {
   static constexpr int payload = 16384;
@@ -98,8 +101,92 @@ void write_fixtures() {
   m.add_vec("norm", yskn::G4_H);
   m.write("gemma4-model.yskn");
 
+  // 2-layer Gemma 4 fixture (layer 0 = sliding_attention, layer 1 = full_attention) for MongrelKV + d_swa_skip_ tests.
+  G4Container m2;
+  m2.model["layers"] = 2;
+  m2.model["layer_types"] = json::array({"sliding_attention", "full_attention"});
+  m2.add_linear("lm_head", 128, 512);
+  m2.add_embed("embed_tokens", 128, yskn::G4_H);
+  m2.add_vec("norm", yskn::G4_H);
+  for (int l = 0; l < 2; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    const bool is_gl = (l == 1);
+    m2.add_linear(p + "self_attn.q_proj", 128, 512);
+    m2.add_linear(p + "self_attn.k_proj", 128, 512);
+    if (!is_gl) m2.add_linear(p + "self_attn.v_proj", 128, 512);
+    m2.add_linear(p + "self_attn.o_proj", 128, 512);
+    m2.add_linear(p + "mlp.gate_proj", 128, 512);
+    m2.add_linear(p + "mlp.up_proj", 128, 512);
+    m2.add_linear(p + "mlp.down_proj", 128, 512);
+    m2.add_vec(p + "input_layernorm", yskn::G4_H);
+    m2.add_vec(p + "post_attention_layernorm", yskn::G4_H);
+    m2.add_vec(p + "pre_feedforward_layernorm", yskn::G4_H);
+    m2.add_vec(p + "post_feedforward_layernorm", yskn::G4_H);
+    m2.add_vec(p + "self_attn.q_norm", is_gl ? yskn::G4_GL_HD : yskn::G4_SL_HD);
+    m2.add_vec(p + "self_attn.k_norm", is_gl ? yskn::G4_GL_HD : yskn::G4_SL_HD);
+    m2.add_vec(p + "layer_scalar", 1);
+  }
+  m2.write("gemma4-2layer.yskn");
+
   m.model["hidden"] = 256;
   m.write("gemma4-wrong-shape.yskn");
+}
+
+std::vector<uint8_t> build_g4_scope8_mkkv_v2(uint16_t layer_id, uint32_t n_tokens, uint8_t layer_quant_id = 1u) {
+  auto w16 = [](std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+  };
+  auto w32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+  };
+  const uint16_t n_kv = yskn::G4_GL_KVH;
+  const uint16_t hd = yskn::G4_GL_HD;
+  const uint32_t n_el = n_tokens * static_cast<uint32_t>(n_kv) * static_cast<uint32_t>(hd);
+  const uint8_t lgs = (layer_quant_id == 1u) ? 0u : 32u;
+  const uint32_t dlen = (layer_quant_id == 1u) ? (n_el * 2u) : (layer_quant_id == 2u ? n_el : (n_el / 2u));
+  const uint32_t slen = (layer_quant_id == 1u) ? 0u : ((n_el / 32u) * 2u);
+
+  std::vector<uint8_t> out;
+  out.insert(out.end(), {'M', 'K', 'K', 'V'});
+  w16(out, 2u);     // version = 2
+  out.push_back(8u);    // scope_id = 8 (generic_global)
+  out.push_back(0xFFu); // mixed_v2
+  w16(out, 0u);     // header group_size = 0
+  w16(out, n_kv);
+  w32(out, n_tokens);
+  w16(out, 1u);     // n_layers = 1
+  w16(out, 0u);     // flags = 0
+
+  w16(out, layer_id);
+  w16(out, hd);
+  out.push_back(layer_quant_id);
+  out.push_back(lgs);
+  out.push_back(0u);
+  out.push_back(0u);
+  w32(out, dlen);
+  w32(out, dlen);
+  w32(out, slen);
+  w32(out, slen);
+
+  if (layer_quant_id == 1u) {
+    // Valid finite BF16 (+0.25 = 0x3E80)
+    for (uint32_t i = 0; i < dlen * 2u; i += 2u) {
+      out.push_back(0x80u);
+      out.push_back(0x3Eu);
+    }
+  } else {
+    // Finite quantized data (1) + positive finite FP16 scales (0x3800 = 0.5)
+    out.insert(out.end(), dlen * 2u, 0x11u);
+    for (uint32_t i = 0; i < slen * 2u; i += 2u) {
+      out.push_back(0x00u);
+      out.push_back(0x38u);
+    }
+  }
+  return out;
 }
 
 bool try_open(const char* path, std::unique_ptr<yskn::EngineGemma4>& out) {
@@ -189,6 +276,131 @@ void test_graph_capture_faults() {
   std::puts("Gemma4: graph capture begin/end/instantiate faults, retry, suppress drop, and close passed");
 }
 
+void test_swa_skip_graph_preservation_cache_and_f2_rollback() {
+  reset();
+  std::unique_ptr<yskn::EngineGemma4> eng;
+  require(try_open("gemma4-2layer.yskn", eng), "open 2-layer Gemma4 fixture failed");
+
+  // 1. Capture standard 1-row graph and record the persistent d_swa_skip_ device pointer.
+  g_last_swa_skip_ptr = nullptr;
+  int32_t tok = 1;
+  int32_t am = 0;
+  eng->verify(&tok, 1, /*use_graph=*/1, &am, nullptr, nullptr);
+  require(live_count(Kind::exec) == 1, "expected 1 captured exec graph");
+  require(yskn_mock_cuda::graph_launches == 1, "expected initial graph launch");
+  require(g_last_swa_skip_ptr != nullptr, "launch_g4_attn_sl must receive persistent non-null d_swa_skip_ pointer");
+  const void* const d_swa_skip_ptr = g_last_swa_skip_ptr;
+
+  // Build two scope_id=8 generic_global v2 pages (BF16 and INT4_G32) covering global layer 1.
+  const auto wire_bf16 = build_g4_scope8_mkkv_v2(/*layer_id=*/1u, /*n_tokens=*/4u, /*layer_quant_id=*/1u);
+  const auto wire_q4 = build_g4_scope8_mkkv_v2(/*layer_id=*/1u, /*n_tokens=*/4u, /*layer_quant_id=*/3u);
+
+  // 2. Inject scope_id=8 page -> graph MUST remain captured, d_swa_skip_ updated async to {0, 4}, zero device sync!
+  yskn_mock_cuda::clear_transfer_stats();
+  yskn_mock_cuda::record_ops = true;
+  int32_t n_inj = 0;
+  int32_t swa_sparse = 0;
+  eng->inject_mongrel_kv_wire(wire_bf16.data(), wire_bf16.size(), 0, 0, &n_inj, &swa_sparse);
+  require(n_inj == 4 && swa_sparse != 0, "scope_id=8 sparse injection returned wrong n_tokens/swa_sparse");
+  require(eng->position() == 4, "position must advance to 4 after injection");
+  require(live_count(Kind::exec) == 1, "inject_mongrel_kv_wire must NOT drop captured CUDA graphs");
+  require(yskn_mock_cuda::device_sync_count == 0, "inject_mongrel_kv_wire must NOT call cudaDeviceSynchronize");
+
+  // Verify async H2D update to persistent d_swa_skip_ wrote {0, 4}.
+  bool saw_skip_0_4 = false;
+  for (const auto& rec : yskn_mock_cuda::recorded_memcpys) {
+    if (rec.dst == d_swa_skip_ptr && rec.kind == cudaMemcpyHostToDevice && rec.bytes == 2u * sizeof(int)) {
+      int vals[2] = {-1, -1};
+      std::memcpy(vals, rec.small_h2d.data(), sizeof(vals));
+      if (vals[0] == 0 && vals[1] == 4) saw_skip_0_4 = true;
+    }
+  }
+  require(saw_skip_0_4, "d_swa_skip_ was not updated asynchronously to {0, 4}");
+
+  // Replay captured graph during MongrelKV-injected turn (NO re-capture!).
+  eng->verify(&tok, 1, /*use_graph=*/1, &am, nullptr, nullptr);
+  require(live_count(Kind::exec) == 1 && yskn_mock_cuda::graph_launches == 2,
+          "captured CUDA graph was not reused on MongrelKV-injected turn");
+
+  // clear_mongrel_kv() & reset() MUST preserve captured graphs and update d_swa_skip_ back to {0, 0}.
+  yskn_mock_cuda::clear_transfer_stats();
+  eng->clear_mongrel_kv();
+  require(live_count(Kind::exec) == 1, "clear_mongrel_kv must preserve captured CUDA graphs");
+  bool saw_skip_0_0 = false;
+  for (const auto& rec : yskn_mock_cuda::recorded_memcpys) {
+    if (rec.dst == d_swa_skip_ptr && rec.kind == cudaMemcpyHostToDevice && rec.bytes == 2u * sizeof(int)) {
+      int vals[2] = {-1, -1};
+      std::memcpy(vals, rec.small_h2d.data(), sizeof(vals));
+      if (vals[0] == 0 && vals[1] == 0) saw_skip_0_0 = true;
+    }
+  }
+  require(saw_skip_0_0, "clear_mongrel_kv did not reset d_swa_skip_ to {0, 0}");
+  eng->reset();
+  require(live_count(Kind::exec) == 1, "reset() must preserve captured CUDA graphs");
+  eng->verify(&tok, 1, /*use_graph=*/1, &am, nullptr, nullptr);
+  require(live_count(Kind::exec) == 1 && yskn_mock_cuda::graph_launches == 3,
+          "captured CUDA graph was not reused after clear_mongrel_kv/reset");
+
+  // 3. GPU hydrated cache hit: 2nd injection of identical wire_bf16 uses pure D2D (ZERO large H2D, ZERO device sync).
+  eng->reset();
+  yskn_mock_cuda::clear_transfer_stats();
+  int32_t n_inj2 = 0;
+  swa_sparse = 0;
+  eng->inject_mongrel_kv_wire(wire_bf16.data(), wire_bf16.size(), 0, 0, &n_inj2, &swa_sparse);
+  require(n_inj2 == 4 && swa_sparse != 0 && eng->position() == 4, "2nd cached injection failed");
+  require(yskn_mock_cuda::device_sync_count == 0, "cached injection must NOT call cudaDeviceSynchronize");
+  require(yskn_mock_cuda::d2d_memcpy_count > 0, "cached injection must materialize via GPU D2D copies");
+  size_t max_h2d_on_hit = 0;
+  for (const auto& rec : yskn_mock_cuda::recorded_memcpys) {
+    if (rec.kind == cudaMemcpyHostToDevice) max_h2d_on_hit = std::max(max_h2d_on_hit, rec.bytes);
+  }
+  require(max_h2d_on_hit <= 16u, "GPU hydrated cache hit should perform zero large H2D uploads");
+
+  // 4. F2 Rollback sweep: inject cudaMemcpyAsync failures at EVERY Phase-2 copy step on an uncached page (wire_q4).
+  eng->reset();
+  // Measure total Phase-2 memcpy count on a clean miss first using a distinct page (6 tokens), then sweep faults on wire_q4.
+  const auto wire_q4_6 = build_g4_scope8_mkkv_v2(/*layer_id=*/1u, /*n_tokens=*/6u, /*layer_quant_id=*/3u);
+  yskn_mock_cuda::clear_transfer_stats();
+  int32_t n_probe = 0;
+  eng->inject_mongrel_kv_wire(wire_q4_6.data(), wire_q4_6.size(), 0, 0, &n_probe, &swa_sparse);
+  const int phase2_copies = yskn_mock_cuda::memcpy_async_count;
+  require(phase2_copies >= 4, "expected multiple Phase-2 cudaMemcpyAsync calls");
+
+  for (int fail_step = 1; fail_step <= phase2_copies; ++fail_step) {
+    eng->reset();
+    yskn_mock_cuda::clear_transfer_stats();
+    yskn_mock_cuda::fail_memcpy_async_at = fail_step;
+    bool threw = false;
+    try {
+      int32_t n_fail = 0;
+      eng->inject_mongrel_kv_wire(wire_q4.data(), wire_q4.size(), 0, 0, &n_fail, &swa_sparse);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    yskn_mock_cuda::fail_memcpy_async_at = 0;
+    require(threw, "F2 fault injection step did not throw");
+    require(eng->position() == 0, "F2 rollback must reset position to 0");
+    require(live_count(Kind::exec) == 1, "F2 rollback must preserve captured CUDA graphs");
+    if (fail_step > 1) {
+      require(yskn_mock_cuda::memset_async_count > 0 && yskn_mock_cuda::memset_async_bytes > 0,
+              "F2 rollback must scrub previously written GPU KV spans with cudaMemsetAsync");
+    }
+  }
+  // Subsequent healthy injection of wire_q4 must succeed cleanly after repeated F2 rollbacks!
+  yskn_mock_cuda::clear_transfer_stats();
+  int32_t n_ok = 0;
+  swa_sparse = 0;
+  eng->inject_mongrel_kv_wire(wire_q4.data(), wire_q4.size(), 0, 0, &n_ok, &swa_sparse);
+  require(n_ok == 4 && swa_sparse != 0 && eng->position() == 4, "healthy injection after F2 rollback failed");
+  require(live_count(Kind::exec) == 1, "graph still preserved after recovery injection");
+
+  yskn_mock_cuda::record_ops = false;
+  watch_teardown();
+  eng.reset();
+  reset();
+  std::puts("Gemma4: persistent d_swa_skip_ graph preservation, GPU cache hit, F2 rollback/scrub, and scope_id=8 passed");
+}
+
 }  // namespace
 
 // No-op stubs for CUDA kernel / helper TUs (ZERO .cu files / ZERO libcudart).
@@ -243,7 +455,9 @@ void launch_g4_qkv_gl_post(long long*, long long*, const float*, const float*, c
                            const float*, const int*, const uint8_t*, int, int, uint16_t*,
                            uint8_t*, uint16_t*, uint8_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, cudaStream_t) {}
 void launch_g4_attn_sl(const uint16_t*, const uint16_t*, const uint16_t*, const int*, const uint8_t*, int,
-                       float*, float*, float*, const int8_t*, int8_t*, float*, int, cudaStream_t) {}
+                       float*, float*, float*, const int8_t*, int8_t*, float*, int, cudaStream_t, const int* d_swa_skip) {
+  g_last_swa_skip_ptr = d_swa_skip;
+}
 void launch_g4_attn_gl(const uint16_t*, const uint8_t*, const uint16_t*, const uint8_t*, const uint16_t*,
                        const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, const int*, const uint8_t*,
                        int, int, float*, float*, float*, const int8_t*, int8_t*, float*, int, cudaStream_t) {}
@@ -301,7 +515,8 @@ int main() {
   write_fixtures();
   test_open_and_fault_injection();
   test_graph_capture_faults();
-  for (const char* p : {"gemma4-model.yskn", "gemma4-wrong-shape.yskn"}) std::filesystem::remove(p);
+  test_swa_skip_graph_preservation_cache_and_f2_rollback();
+  for (const char* p : {"gemma4-model.yskn", "gemma4-2layer.yskn", "gemma4-wrong-shape.yskn"}) std::filesystem::remove(p);
   std::filesystem::current_path(build_dir);
   std::filesystem::remove(fixture_dir);
   std::puts("EngineGemma4 failed open, graph capture, and teardown passed");

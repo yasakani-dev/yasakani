@@ -376,6 +376,11 @@ OPTIONAL_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     **VISION_SIGNATURES,
 }
 
+MONGRELKV_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_inject_mongrel_kv": ([P, C.c_void_p, C.c_size_t, I64, I64, C.POINTER(I32)], I32),
+    "yskn_q4_clear_mongrel_kv": ([P], I32),
+}
+
 # Additive Looped-Qwen4 C ABI extensions (bound optionally so older DLLs keep supports_loop=False
 # and legacy ABI v1 25-symbol tables remain 100% unchanged).
 LOOP_SIGNATURES: Dict[str, Tuple[list, Any]] = {
@@ -720,6 +725,7 @@ class Qwen4NativeLib:
             LOGIT_READOUT_SIGNATURES,
             VERIFY_SIGNATURES,
             CLEF_SIGNATURES,
+            MONGRELKV_SIGNATURES,
         ):
             for name, (argtypes, restype) in sig_map.items():
                 f = getattr(self.dll, name, None)
@@ -928,6 +934,8 @@ class Qwen4Engine:
         self._lock = threading.RLock()
         self._cancelled = False
         self._had_cancel = False
+        self._active_cache_salt: str = ""
+        self._active_mongrel_kv: bool = False
         self._doubtful = False                     # set by any failed native call until the next reset / restore
         self._reset_error: Optional[str] = None
         self._handle: Any = None
@@ -1454,6 +1462,8 @@ class Qwen4Engine:
         self._prompt_boundary = 0
         self._fed_mm_sig = None
         self._last_pred = None
+        self._active_cache_salt = ""
+        self._active_mongrel_kv = False
         try:
             self._check(int(self._f["yskn_q4_reset"](self._handle)), "yskn_q4_reset")
         except Exception as error:
@@ -1783,8 +1793,17 @@ class Qwen4Engine:
             self._had_cancel = False
             self._doubtful = False
 
+    @property
+    def supports_mongrel_kv(self) -> bool:
+        return "yskn_q4_inject_mongrel_kv" in self._f and "yskn_q4_clear_mongrel_kv" in self._f
+
+    def clear_mongrel_kv(self) -> None:
+        with self._lock:
+            self._need_open()
+            self._reset_locked()
+
     def _cache_save_tokens(self, *, keep: int = 0) -> Optional[List[int]]:
-        if self._fed_mm_sig is not None or self._doubtful:
+        if self._fed_mm_sig is not None or self._doubtful or self._active_mongrel_kv:
             return None
         cache = self.conv_cache
         pos = self._prompt_boundary
@@ -1798,15 +1817,25 @@ class Qwen4Engine:
                 return None
         return self._fed_ids
 
-    def _read_prompt_cached(self, ids: List[int], *, keep: int = 0) -> Optional[Tuple[int, int]]:
+    def _read_prompt_cached(self, ids: List[int], *, keep: int = 0, cache_salt: str = "") -> Optional[Tuple[int, int]]:
         """Save the outgoing state, then continue a saved prefix of ``ids`` if there is one."""
         cache = self.conv_cache
         held = self._cache_save_tokens(keep=keep)
-        cand = cache.switch(self, held, self._last_pred, ids)
+        cand = cache.switch(
+            self,
+            held,
+            self._last_pred,
+            ids,
+            held_cache_salt=self._active_cache_salt,
+            held_swa_sparse=self._active_mongrel_kv,
+            cache_salt=cache_salt,
+        )
         # A cache miss after a failed restore is usable only if the engine recovered.
         self._need_open()
         if cand is None:
             return None
+        self._active_cache_salt = cache_salt
+        self._active_mongrel_kv = False
         k = len(cand.tokens)
         if k == len(ids):
             if self._last_pred is None or (self._suppress_set and int(self._last_pred) in self._suppress_set):
@@ -1943,34 +1972,81 @@ class Qwen4Engine:
             self._check(int(fn(self._handle, k, _i32_ptr(ids), _f32_ptr(values))), op)
             return ids, values
 
-    def read_prompt(self, prompt_ids: Sequence[int] | np.ndarray) -> Tuple[int, int]:
+    def read_prompt(
+        self,
+        prompt_ids: Sequence[int] | np.ndarray,
+        *,
+        cache_salt: str = "",
+        mongrel_kv: Any = None,
+    ) -> Tuple[int, int]:
         """Load ``prompt_ids`` into the engine, reusing live prefix state whenever possible.
 
-        Returns ``(first_next_tok, cached_tokens)``.
+        Returns ``(first_next_tok, cached_tokens)``. Enforces strict ``cache_salt`` isolation
+        and two-phase ``MHSP`` v1/v2 MongrelKV hydration when ``mongrel_kv`` is supplied.
         """
         ids = [int(x) for x in np.asarray(prompt_ids, dtype=np.int32).ravel().tolist()]
         if not ids:
             raise ValueError("read_prompt requires at least one token ID")
         with self._lock:
             self._need_open()
+            if mongrel_kv is not None:
+                return self._read_prompt_mongrel_kv(ids, mongrel_kv)
             if len(ids) > self.max_ctx:
                 raise Qwen4Error(f"read_prompt overflow: {len(ids)} > max_ctx={self.max_ctx}")
-            result = self._read_prompt(ids)
+            result = self._read_prompt(ids, cache_salt=cache_salt)
             self._prompt_boundary = len(ids)
             return result
 
-    def _read_prompt(self, ids: List[int]) -> Tuple[int, int]:
+    def _read_prompt_mongrel_kv(self, ids: List[int], plan: Any) -> Tuple[int, int]:
+        if not self.supports_mongrel_kv:
+            raise Qwen4Error("mongrelkv: loaded yskn_qwen4 library does not export yskn_q4_inject_mongrel_kv")
+        if int(plan.n_tokens) + len(ids) > self.max_ctx:
+            raise Qwen4Error(
+                f"mongrelkv: MHSP n_pos={plan.n_tokens} + continuation={len(ids)} > max_ctx={self.max_ctx}"
+            )
+        # Preserve any outgoing non-MongrelKV conversation in conv_cache before resetting live state.
+        if self.conv_cache is not None and self._fed_ids and not self._active_mongrel_kv:
+            held = self._cache_save_tokens(keep=0)
+            if held:
+                self.conv_cache.save(self, held, self._last_pred, cache_salt=self._active_cache_salt)
+        self._reset_locked()
+        raw = plan.raw_bytes
+        if isinstance(raw, memoryview):
+            if not raw.c_contiguous:
+                raw = raw.tobytes()
+        elif not isinstance(raw, (bytes, bytearray)):
+            raw = bytes(raw)
+        raw_arr = np.frombuffer(raw, dtype=np.uint8)
+        n_inj = C.c_int32(0)
+        rc = int(
+            self._f["yskn_q4_inject_mongrel_kv"](
+                self._handle,
+                C.c_void_p(int(raw_arr.ctypes.data)) if raw_arr.size else C.c_void_p(0),
+                C.c_size_t(int(raw_arr.size)),
+                C.c_int64(int(plan.pos_offset)),
+                C.c_int64(int(plan.captured_token_origin)),
+                C.byref(n_inj),
+            )
+        )
+        self._check(rc, "yskn_q4_inject_mongrel_kv", recover=True)
+        injected = int(n_inj.value)
+        self._fed_ids = [-1] * injected
+        self._active_mongrel_kv = True
+        self._active_cache_salt = str(plan.cache_salt)
+        nxt = self.prefill(ids)
+        self._prompt_boundary = injected + len(ids)
+        return nxt, injected
+
+    def _read_prompt(self, ids: List[int], *, cache_salt: str = "") -> Tuple[int, int]:
         # Caller holds the engine lock.
-        if self._fed_mm_sig is not None:
-            # Never alias a pure-text prompt onto a live multimodal state with non-zero MRoPE delta / injected embeds.
-            # With the conversation cache, a saved text conversation that is a prefix of the prompt (the one held before
-            # the image came, see read_prompt_multimodal) is restored instead: restore_state puts back a text state
-            # (rope delta 0, its own checkpoints and drafter position), and only the rest of the prompt is read.
-            self.reset()
+        if self._fed_mm_sig is not None or self._active_mongrel_kv or self._active_cache_salt != cache_salt:
+            # Never alias live state across multimodal, MongrelKV, or distinct cache_salt tenants.
             if self.conv_cache is not None:
-                got = self._read_prompt_cached(ids)
+                got = self._read_prompt_cached(ids, cache_salt=cache_salt)
                 if got is not None:
                     return got
+            self.reset()
+            self._active_cache_salt = cache_salt
             nxt = self.prefill(ids)
             return nxt, 0
         fed = self._fed_ids
@@ -1993,9 +2069,9 @@ class Qwen4Engine:
         cache = self.conv_cache
         cache_saved_current = False
         if cache is not None:
-            cand = cache.find(ids)
+            cand = cache.find(ids, cache_salt=cache_salt)
             if cand is not None and len(cand.tokens) > target_pos:
-                got = self._read_prompt_cached(ids, keep=target_pos)
+                got = self._read_prompt_cached(ids, keep=target_pos, cache_salt=cache_salt)
                 if got is not None:
                     return got
                 # A failed restore may have reset the live context.
@@ -2005,7 +2081,7 @@ class Qwen4Engine:
                 # Save before rollback overwrites the outgoing prompt boundary.
                 held = self._cache_save_tokens(keep=target_pos)
                 if held:
-                    cache.save(self, held, self._last_pred, protect=cand)
+                    cache.save(self, held, self._last_pred, protect=cand, cache_salt=self._active_cache_salt)
                     cache_saved_current = True
                 target_pos = min(target_pos, len(self._fed_ids))
 
@@ -2017,10 +2093,11 @@ class Qwen4Engine:
         # Case 4: Full reset + fresh prefill (with the conversation cache: save the conversation held now and continue a
         # saved one when there is one for this prompt)
         if cache is not None and not cache_saved_current:
-            got = self._read_prompt_cached(ids)
+            got = self._read_prompt_cached(ids, cache_salt=cache_salt)
             if got is not None:
                 return got
         self.reset()
+        self._active_cache_salt = cache_salt
         nxt = self.prefill(ids)
         return nxt, 0
 
@@ -2077,11 +2154,20 @@ class Qwen4Engine:
             self._fed_mm_sig = mm_sig if mm_sig is not None else ("mm", len(ids), tuple(image_grids_thw), tuple(video_grids_thw))
             return nxt, 0
 
-    def prefill_logits(self, ids: Sequence[int] | np.ndarray, *, reset: bool = True) -> np.ndarray:
+    def prefill_logits(
+        self,
+        ids: Sequence[int] | np.ndarray,
+        *,
+        reset: bool = True,
+        mongrel_kv: Any = None,
+        cache_salt: str = "",
+    ) -> np.ndarray:
         """Prefill ``ids`` and return FP32 logits ``[vocab_size]`` (compatible with YASAKANI constrained runner)."""
         with self._lock:
-            if reset:
-                self.read_prompt(ids)
+            if mongrel_kv is not None:
+                self.read_prompt(ids, cache_salt=cache_salt, mongrel_kv=mongrel_kv)
+            elif reset or self._active_mongrel_kv or cache_salt != self._active_cache_salt:
+                self.read_prompt(ids, cache_salt=cache_salt)
             else:
                 self.prefill(ids)
             return self.get_logits(copy=True)

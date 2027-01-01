@@ -51,6 +51,8 @@ class SavedConversation:
     buf: Any                 # the engine's host_buffer()
     n: int                   # bytes of the blob in ``buf``
     last_pred: Optional[int]
+    cache_salt: str = ""     # Normative prefix-cache isolation salt (empty on standard path)
+    swa_sparse: bool = False # Sparse-SWA conversations are never persisted into shared cache
 
 
 ENGINE_CONTRACT: Tuple[str, ...] = ("supports_state", "state_bytes", "host_buffer", "save_state", "restore_state",
@@ -113,11 +115,13 @@ class ConvCache:
             s.buf.free()
 
     # ---- lookup --------------------------------------------------------------------------------------------------------
-    def find(self, ids: Sequence[int]) -> Optional[SavedConversation]:
-        """The saved conversation whose tokens are the longest prefix of ``ids`` (or None)."""
+    def find(self, ids: Sequence[int], *, cache_salt: str = "") -> Optional[SavedConversation]:
+        """The saved conversation whose tokens are the longest prefix of ``ids`` within the same ``cache_salt`` (or None)."""
         best: Optional[SavedConversation] = None
         n_ids = len(ids)
         for s in self._saved:
+            if s.swa_sparse or s.cache_salt != cache_salt:
+                continue
             k = len(s.tokens)
             if k <= n_ids and (best is None or k > len(best.tokens)) and tuple(ids[:k]) == s.tokens:
                 best = s
@@ -171,14 +175,17 @@ class ConvCache:
         return eng.host_buffer(cap)
 
     def save(self, eng: Any, tokens: Sequence[int], last_pred: Optional[int],
-             protect: Optional[SavedConversation] = None) -> bool:
+             protect: Optional[SavedConversation] = None, *, cache_salt: str = "", swa_sparse: bool = False) -> bool:
         """Save the conversation in ``eng`` (its tokens: ``tokens``).  False when it is not saved."""
+        if swa_sparse:
+            return False
         tokens = tuple(int(t) for t in tokens)
         if len(tokens) < self.min_tokens or self.limit <= 0:
             return False
         covered = [
             s for s in self._saved
-            if s is not protect and len(s.tokens) <= len(tokens) and tokens[:len(s.tokens)] == s.tokens
+            if s is not protect and s.cache_salt == cache_salt and len(s.tokens) <= len(tokens)
+            and tokens[:len(s.tokens)] == s.tokens
         ]
         t0 = time.perf_counter()
         buf = None
@@ -199,7 +206,7 @@ class ConvCache:
         for s in covered:
             if s in self._saved:
                 self._drop(s)
-        self._saved.append(SavedConversation(tokens, buf, int(n), last_pred))
+        self._saved.append(SavedConversation(tokens, buf, int(n), last_pred, cache_salt=cache_salt, swa_sparse=False))
         self.stats["saves"] += 1
         self.stats["save_s"] += time.perf_counter() - t0
         return True
@@ -226,14 +233,15 @@ class ConvCache:
 
     # ---- switch conversations ------------------------------------------------------------------------------------------
     def switch(self, eng: Any, held: Optional[Sequence[int]], held_last_pred: Optional[int],
-               ids: Sequence[int]) -> Optional[SavedConversation]:
+               ids: Sequence[int], *, held_cache_salt: str = "", held_swa_sparse: bool = False,
+               cache_salt: str = "") -> Optional[SavedConversation]:
         """A prompt ``ids`` that does not continue the conversation in ``eng`` (its tokens: ``held``; None or empty when
         there is none or it is not to be saved): save that one, then restore the saved conversation whose tokens are the
-        longest prefix of ``ids``.  Returns it (now in ``eng``; read ``ids[len(tokens):]`` next), or None when no saved one
-        serves (the caller reads ``ids`` from scratch)."""
-        cand = self.find(ids)
-        if held:
-            self.save(eng, held, held_last_pred, protect=cand)
+        longest prefix of ``ids`` under the matching ``cache_salt``.  Returns it (now in ``eng``; read ``ids[len(tokens):]``
+        next), or None when no saved one serves (the caller reads ``ids`` from scratch)."""
+        cand = self.find(ids, cache_salt=cache_salt)
+        if held and not held_swa_sparse:
+            self.save(eng, held, held_last_pred, protect=cand, cache_salt=held_cache_salt, swa_sparse=False)
         if cand is None or not self.restore(eng, cand):
             return None
         return cand

@@ -23,6 +23,7 @@ from . import __version__, BUILD_NOTE
 from . import cli_common
 from . import gpu as gpus
 from . import loop_adapter
+from . import mongrelkv
 from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
 from .env_config import get_env
@@ -1154,7 +1155,8 @@ def cmd_serve(args) -> int:
     _turn_settings(args)                         # a wrong value stops here, before the model loads
     conv_mib, conv_explicit = _resolve_serve_conv_cache_mib(args)  # likewise
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, default_max_tokens=args.default_max_tokens,
-                       max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
+                       max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed,
+                       mongrel_kv=mongrelkv.MongrelKvConfig.from_args(args))
 
     if getattr(args, "dump_config", False):
         d = _effective_model_dir(args)
@@ -1205,13 +1207,17 @@ def cmd_serve(args) -> int:
         cur_cfg.loop_omega = float(li.get("omega", 0.0))
         cur_cfg.loop_think_only = bool(li.get("think_only", True))
         if pack.is_hf_inkling2:                  # as the 0.3.0 Inkling-2 path: the model's sampling, the tool ids its template reads
+            cur_cfg.arch = "inkling2"
             cur_cfg.hf_inkling2 = True
             cur_cfg.keep_tool_ids = True
             cur_cfg.sampling_defaults = dict(pack.sampling_defaults)
             cur_cfg.vision_parts = True          # the image parts and messages of a converted folder (image_url, input_image, image)
             cur_cfg.vision_problem = getattr(args, "ink2_vision_problem", "") or ""
         elif getattr(pack, "is_gemma4", False):
+            cur_cfg.arch = "gemma4"
             cur_cfg.keep_tool_ids = True         # Gemma 4 chat_template.jinja maps tool responses via tool_call_id -> function name
+        else:
+            cur_cfg.arch = "qwen35"
         ready = [
             "ready: OpenAI-compatible API at %s/v1   (model id %r%s%s%s%s)" % (
                 base, cur_cfg.model_id,
@@ -1815,6 +1821,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_yarn2_args(sp)
     _add_loop_args(sp)
     _add_steer_args(sp)
+    mongrelkv.add_mongrel_kv_cli_args(sp)
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: this computer only)")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
     sp.add_argument("--api-key", default=get_env("YSKN_API_KEY", "YASAKANI_API_KEY"), help="require this key (or set YSKN_API_KEY / YASAKANI_API_KEY); needed for any non-local --host")
@@ -1864,6 +1871,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_yarn2_args(sp)
     _add_loop_args(sp)
     _add_steer_args(sp)
+    mongrelkv.add_mongrel_kv_cli_args(sp)
     sp.add_argument("--system", help="system prompt")
     sp.add_argument("--max-tokens", type=int, default=32768)
     sp.add_argument("--temperature", type=float, default=None, help="default: the model's (1.0 for Qwen3.8 and Inkling-2, 0.0 for Qwen4)")
@@ -1904,6 +1912,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_yarn2_args(sp)
     _add_loop_args(sp)
     _add_steer_args(sp)
+    mongrelkv.add_mongrel_kv_cli_args(sp)
     sp.add_argument("--edit", action="store_true",
                     help="run the 3 edit tasks of the speed tables in the README (code edit, JSONL edit, long JSONL edit) until the model "
                          "ends its answer; prints tokens, seconds, tok/s, tokens per pass, wide copy passes and whether each answer is "

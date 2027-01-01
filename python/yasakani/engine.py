@@ -319,6 +319,8 @@ class Engine:
         self._msb: Optional[_MsBuffers] = None
         self.suppressed_count = 0
         self.suppressed_ids: FrozenSet[int] = frozenset()
+        self._active_cache_salt: str = ""
+        self._active_mongrel_kv: bool = False
 
     # ---- plumbing --------------------------------------------------------------------------------------------------------------
     def _check(self, rc: int) -> None:
@@ -354,6 +356,15 @@ class Engine:
         with self._lock:
             self._need_open()
             self._check(self._f["yskn_reset"](self._e))
+            self._active_cache_salt = ""
+            self._active_mongrel_kv = False
+
+    def _isolate_cache_salt_locked(self, cache_salt: str) -> None:
+        """Drop live sequence and prompt snapshots whenever tenant ``cache_salt`` changes."""
+        if self._active_mongrel_kv or cache_salt != self._active_cache_salt:
+            self._check(self._f["yskn_reset"](self._e))
+            self._active_cache_salt = cache_salt
+            self._active_mongrel_kv = False
 
     def state_hash(self) -> np.ndarray:
         """Hashes of the whole decode state (for checking that two runs are bit-identical)."""
@@ -549,7 +560,8 @@ class Engine:
     def generate(self, prompt: Sequence[int], max_new: int, *, stop_ids: Optional[Sequence[int]] = EOS_IDS,
                  on_tokens: Optional[Callable[[np.ndarray], None]] = None, spec: Optional[Dict[str, int]] = None,
                  poll_s: float = 0.001, frontier: bool = False,
-                 cancel_requested: Optional[Callable[[], bool]] = None) -> GenResult:
+                 cancel_requested: Optional[Callable[[], bool]] = None,
+                 cache_salt: str = "") -> GenResult:
         """Generate up to ``max_new`` ids (the first one comes from the prompt pass).  ``on_tokens(ids)`` is called on the calling
         thread with all ids produced so far whenever new ones are committed.  If it raises, the generation is cancelled and the
         exception is re-raised after the engine has stopped.  ``stop_ids=None`` ignores stop ids (always runs to ``max_new``); the
@@ -585,6 +597,7 @@ class Engine:
         native_error: Optional[BaseException] = None
         with self._lock:
             self._need_open()
+            self._isolate_cache_salt_locked(cache_salt)
             self._prepare_cancel(cancel_requested)
             self._busy = True
             e = self._e
@@ -986,9 +999,137 @@ class Engine:
         """Whether this native library can reset an in-flight prefill and report a request-local interruption."""
         return "yskn_prepare_cancel" in self._f and "yskn_cancel" in self._f
 
+    @property
+    def supports_mongrel_kv(self) -> bool:
+        return "yskn_inject_mongrel_kv" in self._f and "yskn_clear_mongrel_kv" in self._f
+
+    def clear_mongrel_kv(self) -> None:
+        with self._lock:
+            self._need_open()
+            if "yskn_clear_mongrel_kv" in self._f:
+                self._check(self._f["yskn_clear_mongrel_kv"](self._e))
+            self._check(self._f["yskn_reset"](self._e))
+            self._active_cache_salt = ""
+            self._active_mongrel_kv = False
+
+    def inject_mongrel_kv(self, plan: Any) -> Tuple[int, bool]:
+        """Inject a validated MongrelKV MKKV plan at ``plan.pos_offset`` -> ``(n_tokens, swa_sparse)``."""
+        if not self.supports_mongrel_kv:
+            raise YasakaniError("mongrelkv: loaded engine library does not export yskn_inject_mongrel_kv")
+        raw = plan.raw_bytes
+        if isinstance(raw, memoryview):
+            if not raw.c_contiguous:
+                raw = raw.tobytes()
+        elif not isinstance(raw, (bytes, bytearray)):
+            raw = bytes(raw)
+        raw_arr = np.frombuffer(raw, dtype=np.uint8)
+        n_tok = C.c_int32(0)
+        swa_sparse = C.c_int32(0)
+        with self._lock:
+            self._need_open()
+            rc = self._f["yskn_inject_mongrel_kv"](
+                self._e,
+                C.c_void_p(int(raw_arr.ctypes.data)) if raw_arr.size else C.c_void_p(0),
+                C.c_size_t(int(raw_arr.size)),
+                C.c_int64(int(plan.pos_offset)),
+                C.c_int64(int(plan.captured_token_origin)),
+                C.byref(n_tok),
+                C.byref(swa_sparse),
+            )
+            self._check(rc)
+        return int(n_tok.value), bool(swa_sparse.value)
+
+    def generate_with_mongrel_kv(
+        self,
+        plan: Any,
+        prompt: Sequence[int],
+        max_new: int,
+        *,
+        stop_ids: Optional[Sequence[int]] = EOS_IDS,
+        on_tokens: Optional[Callable[[np.ndarray], None]] = None,
+        cancel_requested: Optional[Callable[[], bool]] = None,
+    ) -> GenResult:
+        """Hydrate a MongrelKV page (supporting ``pos_offset == 0`` and ``pos_offset > 0``) and generate continuation."""
+        a = np.ascontiguousarray(np.asarray(prompt, dtype=np.int32).ravel())
+        if a.size < 1:
+            raise ValueError("mongrelkv: continuation prompt must be non-empty")
+        pos0 = int(plan.pos_offset)
+        if pos0 > int(a.size) - 1:
+            raise YasakaniError("mongrelkv: pos_offset exceeds prompt length (at least 1 continuation token required)")
+        room = self.max_ctx - (int(plan.n_tokens) + int(a.size)) - CONTEXT_MARGIN
+        if room < 1:
+            raise PrefillContextOverflow("mongrelkv: injected page + prompt exceeds max_ctx")
+        stop_set = set(int(x) for x in stop_ids) if stop_ids is not None else set()
+        t0 = time.perf_counter()
+        out_ids: List[int] = []
+        finish = "length"
+        with self._lock:
+            self._need_open()
+            try:
+                self._check(self._f["yskn_reset"](self._e))
+                self._active_cache_salt = str(plan.cache_salt)
+                self._active_mongrel_kv = True
+                self._prepare_cancel(cancel_requested)
+                first = C.c_int32(0)
+                if pos0 > 0:
+                    pre = np.ascontiguousarray(a[:pos0])
+                    self._check(self._f["yskn_prefill"](self._e, pre.ctypes.data, int(pre.size), C.byref(first)))
+                n_inj, _ = self.inject_mongrel_kv(plan)
+                suffix = np.ascontiguousarray(a[pos0:])
+                self._check(self._f["yskn_prefill"](self._e, suffix.ctypes.data, int(suffix.size), C.byref(first)))
+                t_pre = time.perf_counter()
+                tok = int(first.value)
+                limit = min(max(1, int(max_new)), room + 1)
+                out_ids.append(tok)
+                if on_tokens is not None:
+                    on_tokens(np.asarray(out_ids, dtype=np.int32))
+                if tok in stop_set:
+                    finish = "stop"
+                else:
+                    step_buf = np.zeros(1, dtype=np.int32)
+                    while len(out_ids) < limit:
+                        if self._cancelled or (cancel_requested is not None and cancel_requested()):
+                            finish = "cancelled"
+                            break
+                        self._check(self._f["yskn_decode"](self._e, step_buf.ctypes.data, 1))
+                        tok = int(step_buf[0])
+                        out_ids.append(tok)
+                        if on_tokens is not None:
+                            on_tokens(np.asarray(out_ids, dtype=np.int32))
+                        if tok in stop_set:
+                            finish = "stop"
+                            break
+                t_end = time.perf_counter()
+                return GenResult(
+                    ids=out_ids,
+                    finish=finish,
+                    prompt_tokens=int(a.size),
+                    cached_tokens=n_inj,
+                    snap_mode=0,
+                    passes=len(out_ids),
+                    prefill_ms=(t_pre - t0) * 1000.0,
+                    gen_ms=(t_end - t_pre) * 1000.0,
+                    draft_n=0,
+                    draft_n_accepted=0,
+                    stats={},
+                )
+            finally:
+                try:
+                    self.clear_mongrel_kv()
+                except Exception:
+                    pass
+                try:
+                    self._f["yskn_reset"](self._e)
+                except Exception:
+                    pass
+                self._active_cache_salt = ""
+                self._active_mongrel_kv = False
+
     def prefill_logits(self, ids: Sequence[int], *, reset: bool = True,
-                       cancel_requested: Optional[Callable[[], bool]] = None) -> np.ndarray:
-        """Prefill ``ids`` (optionally resetting state first) and return next-token float32 logits."""
+                       cancel_requested: Optional[Callable[[], bool]] = None,
+                       mongrel_kv: Any = None,
+                       cache_salt: str = "") -> np.ndarray:
+        """Prefill ``ids`` (optionally resetting state first and/or injecting ``mongrel_kv``) and return next-token logits."""
         a = np.ascontiguousarray(np.asarray(ids, dtype=np.int32))
         if a.size < 1:
             raise ValueError("prefill_logits requires at least one token id")
@@ -1000,9 +1141,26 @@ class Engine:
         first = C.c_int32(0)
         with self._lock:
             self._need_open()
-            if reset:
+            if mongrel_kv is not None:
                 self._check(self._f["yskn_reset"](self._e))
+                self._active_cache_salt = str(mongrel_kv.cache_salt)
+                self._active_mongrel_kv = True
+            elif reset:
+                self._check(self._f["yskn_reset"](self._e))
+                self._active_cache_salt = cache_salt
+                self._active_mongrel_kv = False
+            elif self._active_mongrel_kv or cache_salt != self._active_cache_salt:
+                self._isolate_cache_salt_locked(cache_salt)
             self._prepare_cancel(cancel_requested)
+            if mongrel_kv is not None:
+                pos0 = int(mongrel_kv.pos_offset)
+                if pos0 > int(a.size) - 1:
+                    raise YasakaniError("mongrelkv: pos_offset exceeds prompt length")
+                if pos0 > 0:
+                    pre = np.ascontiguousarray(a[:pos0])
+                    self._check(self._f["yskn_prefill"](self._e, pre.ctypes.data, int(pre.size), C.byref(first)))
+                self.inject_mongrel_kv(mongrel_kv)
+                a = np.ascontiguousarray(a[pos0:])
             rc = self._f["yskn_prefill"](self._e, a.ctypes.data, int(a.size), C.byref(first))
             if rc and "yskn_prepare_cancel" not in self._f:
                 # Older binaries report context refusal through their generic error status.

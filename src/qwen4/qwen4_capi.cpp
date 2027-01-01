@@ -913,4 +913,42 @@ YSKN_Q4_API int32_t yskn_q4_steer_test_apply(const char* const* specs,
   }
 }
 
+YSKN_Q4_API int32_t yskn_q4_inject_mongrel_kv(yskn_q4_engine* e,
+                                              const uint8_t* wire_bytes,
+                                              size_t wire_len,
+                                              int64_t pos_offset,
+                                              int64_t captured_token_origin,
+                                              int32_t* out_n_tokens) {
+  clear_err();
+  if (!e || !e->eng || !wire_bytes || wire_len == 0) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_inject_mongrel_kv arguments");
+  }
+  try {
+    cudaError_t ce = cudaSetDevice(e->device);
+    if (ce != cudaSuccess) {
+      return set_err(YSKN_Q4_ERR_CUDA, std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce));
+    }
+    e->eng->clear_cancel();
+    e->eng->inject_mongrel_kv_wire(wire_bytes, wire_len, pos_offset, captured_token_origin, out_n_tokens);
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_clear_mongrel_kv(yskn_q4_engine* e) {
+  clear_err();
+  if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  try {
+    cudaError_t ce = cudaSetDevice(e->device);
+    if (ce != cudaSuccess) {
+      return set_err(YSKN_Q4_ERR_CUDA, std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce));
+    }
+    e->eng->clear_mongrel_kv();
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
 }  // extern "C"

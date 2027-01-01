@@ -253,6 +253,17 @@ class NativeLib:
             for name, f in found.items():
                 f.argtypes, f.restype = MS_SAVE_SIGNATURES[name]
                 self.fn[name] = f
+        # Opt-in Mindfall MongrelKV sparse global injection (Gemma 4; optional for older libraries)
+        mk_inj = getattr(self.dll, "yskn_inject_mongrel_kv", None)
+        mk_clr = getattr(self.dll, "yskn_clear_mongrel_kv", None)
+        self.supports_mongrel_kv = mk_inj is not None and mk_clr is not None
+        if self.supports_mongrel_kv:
+            mk_inj.argtypes = [P, C.c_void_p, C.c_size_t, C.c_int64, C.c_int64, C.POINTER(C.c_int32), C.POINTER(C.c_int32)]
+            mk_inj.restype = I
+            mk_clr.argtypes = [P]
+            mk_clr.restype = I
+            self.fn["yskn_inject_mongrel_kv"] = mk_inj
+            self.fn["yskn_clear_mongrel_kv"] = mk_clr
 
     def build_info(self) -> str:
         """``cuda=13020;wide=1`` (0.1.7 and newer), "" for older libraries."""

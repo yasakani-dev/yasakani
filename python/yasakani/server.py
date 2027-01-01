@@ -46,7 +46,7 @@ from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
 
-from . import anthropic, api_common, clairic, grammar, responses, steer, systemone
+from . import anthropic, api_common, clairic, grammar, mongrelkv, responses, steer, systemone
 from ._native import YasakaniError
 from .api_common import SamplingAndLimits, SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
@@ -256,7 +256,8 @@ class ServerMetrics:
 class ServerConfig:
     def __init__(self, host="127.0.0.1", port=8765, api_key=None, model_id="qwen3.8-27b", default_max_tokens=32768,
                  max_tokens_cap=None, default_thinking_budget=None, hf_inkling2=False, prefix_cache_mb=DEFAULT_PREFIX_CACHE_MB,
-                 qwen4=False, default_seed: Optional[int] = None, steer_specs: Sequence[str] = ()):
+                 qwen4=False, default_seed: Optional[int] = None, steer_specs: Sequence[str] = (),
+                 mongrel_kv: Optional[mongrelkv.MongrelKvConfig] = None, arch: Optional[str] = None):
         self.host, self.port, self.api_key, self.model_id = host, int(port), api_key, model_id
         self.default_max_tokens, self.max_tokens_cap = int(default_max_tokens), max_tokens_cap
         self.hf_inkling2 = bool(hf_inkling2)               # the Inkling-2 engine of #28 (a folder without yasakani.json)
@@ -264,6 +265,8 @@ class ServerConfig:
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         self.default_seed = None if default_seed is None else int(default_seed)
         self.steer_specs: Tuple[str, ...] = tuple(str(x) for x in (steer_specs or ()))
+        self.mongrel_kv: mongrelkv.MongrelKvConfig = mongrel_kv if mongrel_kv is not None else mongrelkv.MongrelKvConfig()
+        self.arch: Optional[str] = arch if arch is not None else ("qwen4" if self.qwen4 else ("inkling2" if self.hf_inkling2 else None))
         self.decisions_only = False
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
@@ -574,6 +577,16 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
         raise RequestError("min_answer_tokens is only supported for Qwen4")
     if reserve > limits.max_tokens:
         raise RequestError("min_answer_tokens exceeds max_tokens")
+    mk_plan, cache_salt = mongrelkv.validate_mongrel_kv_request(
+        body,
+        getattr(cfg, "mongrel_kv", None),
+        messages=messages,
+        arch=getattr(cfg, "arch", None),
+    )
+    if mk_plan is not None:
+        kw["enable_thinking"] = False
+        kw.pop("reasoning_effort", None)
+        thinking_budget = 0
     return ChatParams(
         messages=messages, max_tokens=limits.max_tokens, min_answer_tokens=reserve,
         temperature=limits.temperature,
@@ -586,7 +599,9 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
         tool_choice="required" if tools and (choice == "required" or forced) else None,
         response_format=response_format,
         parallel_tool_calls=True if parallel_tc is None else parallel_tc,
-        include_generation_details=body.get("include_generation_details") is True)
+        include_generation_details=body.get("include_generation_details") is True,
+        mongrel_kv=mk_plan,
+        cache_salt=cache_salt)
 
 
 def seeded_tool_call_id(seed: int, index: int = 0, *, turn_salt: Optional[int] = None) -> str:
@@ -1116,6 +1131,24 @@ def make_handler(state: ApiState):
                 return self._json(code, body)
             if self._unauthorized():
                 return
+            if path == "/props":
+                loaded = state.runner is not None
+                max_ctx = _runner_max_ctx(state.runner) if state.runner else None
+                arch = (cfg.arch or "").strip().lower()
+                props = dict(
+                    model_alias=cfg.model_id,
+                    total_slots=int(state.sched.status()["parallel"]) if state.sched is not None else 1,
+                    default_generation_settings=dict(n_ctx=max_ctx or 0),
+                    loaded=loaded,
+                )
+                if cfg.mongrel_kv.enabled and state.sched is None and cfg.loop_passes <= 1:
+                    if arch == "gemma4":
+                        props["supports_mongrel_kv_v2"] = True
+                        props["mongrel_kv_formats"] = ["mkkv"]
+                    elif arch == "qwen4":
+                        props["supports_mongrel_kv_v2"] = True
+                        props["mongrel_kv_formats"] = ["mhsp"]
+                return self._json(200, props)
             if path == "/metrics":
                 return self._text(200, state.metrics.render_prometheus(state.prefix_cache),
                                   content_type="text/plain; version=0.0.4; charset=utf-8")
@@ -1279,6 +1312,14 @@ def make_handler(state: ApiState):
             """--parallel N: the scheduler generates; the template, the tokens and the length check are made here, outside any lock
             (only the images are read and encoded one request at a time).  A request that waits or runs without a stream is cancelled
             when its client goes away (the socket is looked at once a second)."""
+            if getattr(params, "mongrel_kv", None) is not None:
+                self._rl_note("rejected")
+                self._error(400, "mongrel_kv: --parallel multi-stream scheduler does not support MongrelKV injection")
+                return False
+            if getattr(params, "cache_salt", ""):
+                self._rl_note("rejected")
+                self._error(400, "cache_salt: --parallel multi-stream scheduler does not isolate per-request cache_salt")
+                return False
             try:
                 if has_images(params):
                     with state.image_lock:
@@ -1585,7 +1626,7 @@ def make_handler(state: ApiState):
                     self.close_connection = True
                     _client_gone_single_engine()
                     return False
-                if prepared is not None:
+                if prepared is not None and getattr(params, "mongrel_kv", None) is None and not getattr(params, "cache_salt", ""):
                     state.prefix_cache.record(prepared[0])  # updates host-RAM prefix overlap metrics for /metrics
                 state.metrics.record_usage(u)
                 if getattr(self, "_rl", None) is not None:

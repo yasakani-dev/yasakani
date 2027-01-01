@@ -214,7 +214,7 @@ void launch_bdr_shead(float const*, float const*, int8_t const*, float const*, i
 void launch_bdr_topk16(float*, int, float*, int*, int, float*, int*, cudaStream_t) {}
 void launch_g4_argmax_softcap(long long*, float const*, float const*, int, float, uint8_t const*, int, int, float*, int*, float*, int*, uint32_t*, int*, int*, int, cudaStream_t) {}
 void launch_g4_attn_gl(uint16_t const*, uint8_t const*, uint16_t const*, uint8_t const*, uint16_t const*, uint16_t const*, uint16_t const*, uint16_t const*, uint16_t const*, int const*, uint8_t const*, int, int, float*, float*, float*, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
-void launch_g4_attn_sl(uint16_t const*, uint16_t const*, uint16_t const*, int const*, uint8_t const*, int, float*, float*, float*, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_g4_attn_sl(uint16_t const*, uint16_t const*, uint16_t const*, int const*, uint8_t const*, int, float*, float*, float*, int8_t const*, int8_t*, float*, int, cudaStream_t, int const*) {}
 void launch_g4_bdr_a8_cap(float const*, int, int, int8_t const*, int8_t*, float*, int, int, cudaStream_t) {}
 void launch_g4_bdr_a8n(float const*, int, float, uint16_t const*, int8_t const*, float*, int8_t*, float*, int, int, cudaStream_t) {}
 void launch_g4_bdr_attn_comb_a8(float const*, int8_t const*, int8_t*, float*, int, int, cudaStream_t) {}

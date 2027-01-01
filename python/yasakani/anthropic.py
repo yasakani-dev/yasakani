@@ -431,6 +431,18 @@ def parse_messages_request(
     tools, tool_choice, disable_parallel_tool_use = _translate_tools(body.get("tools"), body.get("tool_choice"))
     thinking_budget, kw, response_format, omitted_thinking = _translate_thinking_and_output(body, cfg)
 
+    from . import mongrelkv
+    mk_plan, cache_salt = mongrelkv.validate_mongrel_kv_request(
+        body,
+        getattr(cfg, "mongrel_kv", None),
+        messages=messages,
+        arch=getattr(cfg, "arch", None),
+    )
+    if mk_plan is not None:
+        kw["enable_thinking"] = False
+        kw.pop("reasoning_effort", None)
+        thinking_budget = 0
+
     params = ChatParams(
         messages=messages,
         max_tokens=limits.max_tokens,
@@ -448,6 +460,8 @@ def parse_messages_request(
         tool_choice=tool_choice,
         response_format=response_format,
         parallel_tool_calls=not disable_parallel_tool_use,
+        mongrel_kv=mk_plan,
+        cache_salt=cache_salt,
     )
     opts = {
         "stream": stream,

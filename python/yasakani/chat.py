@@ -441,13 +441,20 @@ class ChatRunner:
         shortens the conversation and tries again."""
         prepared = self.prepare(p)
         prompt, _ = prepared
+        eff_prompt = len(prompt)
+        mk = getattr(p, "mongrel_kv", None)
+        if mk is not None:
+            pos_off = int(getattr(mk, "pos_offset", 0))
+            if pos_off > len(prompt) - 1:
+                raise RequestError("mongrel_kv.pos_offset exceeds prompt length")
+            eff_prompt = len(prompt) + int(getattr(mk, "n_tokens", 0))
         usable = self.engine.max_ctx - CONTEXT_MARGIN
-        room = usable - len(prompt)
+        room = usable - eff_prompt
         want = max(1, int(p.max_tokens))
         floor = MIN_TOOL_OUTPUT_ROOM if p.tools else MIN_OUTPUT_ROOM
         min_room = min(want, floor, max(1, usable // 4))
         if room < min_room:
-            raise context_length_error(len(prompt), self.engine.max_ctx)
+            raise context_length_error(eff_prompt, self.engine.max_ctx)
         return prepared
 
     def run(self, p: ChatParams, emit: Callable[[str, str], None], prepared=None, eng=None) -> Usage:

@@ -50,6 +50,8 @@ class ChatParams:
     parallel_tool_calls: bool = True           # False: stop after emitting the first valid tool call
     min_answer_tokens: int = 0
     include_generation_details: bool = False
+    mongrel_kv: Optional[object] = None        # Validated MongrelKvPlan (None on standard path -> zero overhead)
+    cache_salt: str = ""                       # Isolated prefix/conversation-cache salt ("" on standard path)
 
 
 @dataclass

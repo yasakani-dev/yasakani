@@ -3,16 +3,20 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <list>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <cuda_runtime.h>
 #include "model.hpp"
 #include "q35.hpp"
 #include "args.hpp"
 #include "core/cancel_token.hpp"
+#include "core/mongrelkv.hpp"
 #include "core/steer_hook.cuh"
 
 #ifndef YSKN_UNLIKELY
@@ -206,6 +210,21 @@ public:
   void capture_rows(int k, int n, float* out);
   void debug_hidden(const int32_t* ids, int n, int upto, int mode, float* out);
 
+  // Two-phase atomic MongrelKV sparse global MKKV v1/v2 injection (FP64 proportional RoPE + 4-bit RotG4 + empty-SWA).
+  void inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, int32_t* out_n_tokens, int32_t* out_swa_sparse);
+  void inject_mongrel_kv_wire(const uint8_t* wire_bytes, size_t wire_len, int64_t pos_offset,
+                              int64_t captured_token_origin, int32_t* out_n_tokens, int32_t* out_swa_sparse);
+  void clear_mongrel_kv();
+  void clear_mongrel_kv_cache() noexcept;
+  int  swa_skip_lo() const noexcept { return swa_skip_lo_; }
+  int  swa_skip_hi() const noexcept { return swa_skip_hi_; }
+  const int* swa_skip_device_ptr() const noexcept { return d_swa_skip_; }
+  size_t graph_count() const noexcept { return pgraph_.size(); }
+  uint64_t mongrel_kv_cache_hits() const noexcept { return mk_gpu_cache_hits_; }
+  uint64_t mongrel_kv_cache_misses() const noexcept { return mk_gpu_cache_misses_; }
+  size_t mongrel_kv_cache_bytes() const noexcept { return mk_gpu_cache_bytes_; }
+  size_t mongrel_kv_cache_entries() const noexcept { return mk_gpu_lru_.size(); }
+
   // Accessors for gemma4_bdraft.cu
   uint32_t* emb_codes() const { return emb_codes_; }
   int emb_K() const { return emb_K_; }
@@ -222,7 +241,65 @@ private:
   void run_pass(int M, bool advance, int head_mode, bool topk, bool nll, bool use_graph);
   void head_rows(int row0, int rows, bool advance, bool topk, bool nll);
   void drop_graphs();
+  void sync_swa_skip_device();
   void release_resources() noexcept;
+
+  struct G4HydratedKey {
+    std::array<uint8_t, 32> wire_sha256{};
+    uint32_t wire_crc32 = 0;
+    size_t wire_len = 0;
+    int64_t pos_offset = 0;
+    int64_t captured_token_origin = 0;
+    bool operator==(const G4HydratedKey& o) const noexcept {
+      return wire_crc32 == o.wire_crc32 && wire_len == o.wire_len && pos_offset == o.pos_offset &&
+             captured_token_origin == o.captured_token_origin && wire_sha256 == o.wire_sha256;
+    }
+  };
+  struct G4HydratedKeyHash {
+    size_t operator()(const G4HydratedKey& k) const noexcept {
+      uint64_t h = 14695981039346656037ULL;
+      for (uint8_t b : k.wire_sha256) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+      }
+      h ^= static_cast<uint64_t>(k.wire_crc32) * 0x9E3779B97F4A7C15ULL;
+      h ^= static_cast<uint64_t>(k.wire_len) * 0xBF58476D1CE4E5B9ULL;
+      h ^= static_cast<uint64_t>(k.pos_offset) * 0x94D049BB133111EBULL;
+      h ^= static_cast<uint64_t>(k.captured_token_origin) * 0xD6E8FEB86659FD93ULL;
+      return static_cast<size_t>(h);
+    }
+  };
+  struct G4HydratedGlobalSpan {
+    int lid = 0;
+    size_t kp_off = 0, vp_off = 0, kps_off = 0, vps_off = 0;
+    size_t ksink_off = 0, vsink_off = 0, kring_off = 0, vring_off = 0;
+  };
+  struct G4HydratedSwaSpan {
+    int lid = 0;
+    size_t kbf_off = 0, vbf_off = 0;
+  };
+  struct G4HydratedEntry {
+    G4HydratedKey key{};
+    uint8_t* dev_buf = nullptr;
+    size_t dev_bytes = 0;
+    int64_t n_tok = 0;
+    bool any_uncovered_swa = false;
+    size_t n_sink = 0;
+    int64_t ring_start = 0;
+    size_t n_ring = 0;
+    int64_t swa_t0 = 0;
+    size_t n_swa_keep = 0;
+    std::vector<G4HydratedGlobalSpan> gl_spans;
+    std::vector<G4HydratedSwaSpan> sl_spans;
+  };
+
+  uint8_t* ensure_mk_stage(size_t need_bytes);
+  void inject_mongrel_kv_impl(const yskn::core::StagedMongrelKv& staged, const G4HydratedKey* cache_key,
+                              int32_t* out_n_tokens, int32_t* out_swa_sparse);
+  void commit_g4_hydrated(const uint8_t* src_base, bool src_is_device, bool src_is_pinned_slab,
+                          G4HydratedEntry& layout, int64_t pos0, const G4HydratedKey* cache_key_to_insert,
+                          int32_t* out_n_tokens, int32_t* out_swa_sparse);
+  void rollback_mongrel_kv_phase2(const std::vector<std::pair<void*, size_t>>& written_spans) noexcept;
 
   void load_shead(const char* path);
   void free_shead();
@@ -234,6 +311,10 @@ private:
   int flags_ = 0, V_ = 262144, H_ = G4_H, LH_ = G4_LH, F_ = G4_FFN, nlayers_ = 60;
   float eps_ = 1e-6f, softcap_ = 30.f, sl_theta_ = 10000.f, gl_theta_ = 1000000.f;
   int max_ctx_ = 8192, pos_ = 0, last_M_ = 0, want_ = 0;
+  int swa_skip_lo_ = 0, swa_skip_hi_ = 0;
+  int* d_swa_skip_ = nullptr;
+  bool swa_skip_dirty_ = false;
+  int swa_skip_slot_ = 0;
   int Mmax_ = 64, HM_ = 16, Pmax_ = 256;
   bool specx_scope_ = false;
   int n_sliding_ = 0, n_global_ = 0;
@@ -340,6 +421,20 @@ private:
 
   cudaStream_t st_ = nullptr;
   std::map<int, cudaGraphExec_t> pgraph_;
+
+  // Reusable stream-ordered pinned staging slab + bounded GPU hydrated MongrelKV cache
+  static constexpr size_t kG4MaxPinnedStageBytes = 64u * 1024u * 1024u;
+  uint8_t* h_mk_stage_ = nullptr;
+  size_t h_mk_stage_cap_ = 0;
+  cudaEvent_t ev_mk_stage_done_ = nullptr;
+  bool mk_stage_busy_ = false;
+  std::list<G4HydratedEntry> mk_gpu_lru_;
+  std::unordered_map<G4HydratedKey, std::list<G4HydratedEntry>::iterator, G4HydratedKeyHash> mk_gpu_index_;
+  size_t mk_gpu_cache_bytes_ = 0;
+  size_t mk_gpu_cache_max_bytes_ = 256u * 1024u * 1024u;
+  size_t mk_gpu_cache_max_entries_ = 16u;
+  uint64_t mk_gpu_cache_hits_ = 0;
+  uint64_t mk_gpu_cache_misses_ = 0;
 
   yskn::core::CancelToken cancel_;
   yskn::core::SteerHook steer_;

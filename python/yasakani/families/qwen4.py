@@ -201,12 +201,21 @@ class Qwen4EngineAdapter:
     def visual_context(self, visual: Any) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
+    def clear_mongrel_kv(self) -> None:
+        fn = getattr(self._engine, "clear_mongrel_kv", None)
+        if callable(fn):
+            fn()
+        else:
+            self._engine.reset()
+
     def prefill(
         self,
         prompt_ids: np.ndarray,
         *,
         visual: Any = None,
         want_logits: bool = False,
+        mongrel_kv: Any = None,
+        cache_salt: str = "",
     ) -> PrefillResult:
         eng = self._engine
         mm_images: Tuple[Qwen4PreparedImage, ...] = (
@@ -214,8 +223,13 @@ class Qwen4EngineAdapter:
         )
         vision_stats: Optional[Dict[str, Any]] = None
         if not mm_images:
-            greedy_first, cached = eng.read_prompt(prompt_ids)
+            if mongrel_kv is not None or cache_salt:
+                greedy_first, cached = eng.read_prompt(prompt_ids, cache_salt=cache_salt, mongrel_kv=mongrel_kv)
+            else:
+                greedy_first, cached = eng.read_prompt(prompt_ids)
         else:
+            if mongrel_kv is not None:
+                raise RequestError("mongrel_kv: multimodal prompts cannot be combined with MongrelKV injection")
             if self._vision is None:
                 raise RequestError("multimodal prompt requires Vision Tower configuration")
             if not getattr(eng, "supports_vision", False):
@@ -331,12 +345,37 @@ class Qwen4EngineAdapter:
     ) -> BatchGenResult:
         raise NotImplementedError("Qwen4EngineAdapter runs in token_step execution mode")
 
-    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True, visual: Any = None) -> np.ndarray:
+    def prefill_logits(
+        self,
+        prompt_ids: np.ndarray,
+        *,
+        reset: bool = True,
+        visual: Any = None,
+        mongrel_kv: Any = None,
+        cache_salt: str = "",
+    ) -> np.ndarray:
         eff_vis = visual if visual is not None else self._active_visual
-        if eff_vis is not None or not callable(getattr(self._engine, "prefill_logits", None)):
-            res = self.prefill(prompt_ids, visual=eff_vis, want_logits=True)
+        if (
+            mongrel_kv is not None
+            or eff_vis is not None
+            or not callable(getattr(self._engine, "prefill_logits", None))
+        ):
+            res = self.prefill(
+                prompt_ids,
+                visual=eff_vis,
+                want_logits=True,
+                mongrel_kv=mongrel_kv,
+                cache_salt=cache_salt,
+            )
             assert res.first_logits is not None
             return res.first_logits
+        if cache_salt:
+            try:
+                return self._engine.prefill_logits(prompt_ids, reset=reset, cache_salt=cache_salt)
+            except TypeError:
+                res = self.prefill(prompt_ids, want_logits=True, cache_salt=cache_salt)
+                assert res.first_logits is not None
+                return res.first_logits
         return self._engine.prefill_logits(prompt_ids, reset=reset)
 
     def step_logits(self, token_id: int) -> np.ndarray:

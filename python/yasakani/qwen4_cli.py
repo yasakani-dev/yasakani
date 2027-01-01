@@ -1045,6 +1045,7 @@ def cmd_serve(args) -> int:
     if c._parallel_count(None, env=True) >= 2:
         h.say("note: --parallel is not supported for Qwen4-35B-A3B yet: serving one request at a time")
 
+    from . import mongrelkv
     default_seed = c._serve_default_seed(args)
     cfg = ServerConfig(
         host=args.host,
@@ -1056,6 +1057,8 @@ def cmd_serve(args) -> int:
         prefix_cache_mb=prefix_cache_mb,
         qwen4=True,
         default_seed=default_seed,
+        mongrel_kv=mongrelkv.MongrelKvConfig.from_args(args),
+        arch="qwen4",
     )
     qrun.configure_server_config(cfg)
 

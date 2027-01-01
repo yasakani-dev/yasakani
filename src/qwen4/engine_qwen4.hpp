@@ -3,6 +3,7 @@
 #pragma once
 
 #include "q4_state_blob.hpp"
+#include "../core/mongrelkv.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1438,15 +1439,18 @@ struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_e
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
 #include "q4_state_blob.hpp"
+#include "../core/mongrelkv.hpp"
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "q4_kv_vmm.hpp"
 #endif
 #include <atomic>
 #include <cuda_runtime.h>
+#include <list>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace yskn_q4 {
@@ -1668,6 +1672,17 @@ class EngineQwen4 {
   void state_restore(const void* host, uint64_t n);
   uint64_t instance_id() const { return instance_id_; }
 
+  // Two-phase atomic MongrelKV MHSP v1/v2 hybrid state hydration (GDN + QSA RotG4/BF16 + FP8 Indexer + PLE + MTP/DFlash2 rollback).
+  void inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, int32_t* out_n_tokens);
+  void inject_mongrel_kv_wire(const uint8_t* wire_bytes, size_t wire_len, int64_t pos_offset,
+                              int64_t captured_token_origin, int32_t* out_n_tokens);
+  void clear_mongrel_kv();
+  void clear_mongrel_kv_cache() noexcept;
+  uint64_t mongrel_kv_cache_hits() const noexcept { return mk_gpu_cache_hits_; }
+  uint64_t mongrel_kv_cache_misses() const noexcept { return mk_gpu_cache_misses_; }
+  size_t mongrel_kv_cache_bytes() const noexcept { return mk_gpu_cache_bytes_; }
+  size_t mongrel_kv_cache_entries() const noexcept { return mk_gpu_lru_.size(); }
+
   void request_cancel() noexcept { cancel_token_.request(); }
   void clear_cancel() noexcept { cancel_token_.clear(); }
   bool is_cancelled() const noexcept { return cancel_token_.is_cancelled(); }
@@ -1711,8 +1726,8 @@ class EngineQwen4 {
     return nq * (use_rotg4_ ? 576LL : 2112LL);
   }
   size_t vram_bytes() const {
-    return vram_alloc_ + kv_mapped_bytes() + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
-           loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes()
+    return vram_alloc_ + kv_mapped_bytes() + mk_gpu_cache_bytes_ + (dflash_ ? dflash_->vram_bytes() : 0u) +
+           vision_vram_bytes() + loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes()
 #if defined(YSKN_HIP_RDNA4)
            + head_screen_.vram_bytes()
 #endif
@@ -1791,6 +1806,57 @@ class EngineQwen4 {
 #endif
   void destroy_graph();
   void release_resources() noexcept;
+
+  struct Q4HydratedKey {
+    std::array<uint8_t, 32> wire_sha256{};
+    uint32_t wire_crc32 = 0;
+    size_t wire_len = 0;
+    bool use_rotg4 = true;
+    bool operator==(const Q4HydratedKey& o) const noexcept {
+      return wire_crc32 == o.wire_crc32 && wire_len == o.wire_len && use_rotg4 == o.use_rotg4 &&
+             wire_sha256 == o.wire_sha256;
+    }
+  };
+  struct Q4HydratedKeyHash {
+    size_t operator()(const Q4HydratedKey& k) const noexcept {
+      uint64_t h = 14695981039346656037ULL;
+      for (uint8_t b : k.wire_sha256) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+      }
+      h ^= static_cast<uint64_t>(k.wire_crc32) * 0x9E3779B97F4A7C15ULL;
+      h ^= static_cast<uint64_t>(k.wire_len) * 0xBF58476D1CE4E5B9ULL;
+      h ^= static_cast<uint64_t>(k.use_rotg4 ? 1u : 0u) * 0x94D049BB133111EBULL;
+      return static_cast<size_t>(h);
+    }
+  };
+  struct Q4HydratedQsaSpan {
+    size_t k_bf16_off = 0, v_bf16_off = 0;
+    size_t kp_off = 0, vp_off = 0, ks_off = 0, vs_off = 0;
+    size_t ksink_off = 0, vsink_off = 0, kring_off = 0, vring_off = 0, rtag_off = 0;
+    size_t idx_fp8_off = 0, idx_sc_off = 0, tail_k_off = 0, tail_meta_off = 0;
+  };
+  struct Q4HydratedEntry {
+    Q4HydratedKey key{};
+    uint8_t* dev_buf = nullptr;
+    size_t dev_bytes = 0;
+    int32_t n_pos = 0;
+    size_t n_pool = 0;
+    size_t gdn_s_off = 0, gdn_s_bytes = 0;
+    size_t gdn_conv_off = 0, gdn_conv_bytes = 0;
+    size_t ple_conv_off = 0, ple_conv_bytes = 0;
+    size_t ple_ctx2_off = 0;
+    int32_t ple_ctx2[2] = {0, 0};
+    std::vector<int32_t> tok_hist;
+    std::vector<Q4HydratedQsaSpan> qsa_spans;
+  };
+
+  uint8_t* ensure_mk_stage(size_t need_bytes);
+  void inject_mongrel_kv_impl(const yskn::core::StagedMongrelKv& staged, const Q4HydratedKey* cache_key,
+                              int32_t* out_n_tokens);
+  void commit_q4_hydrated(const uint8_t* src_base, bool src_is_device, bool src_is_pinned_slab,
+                          Q4HydratedEntry& layout, const Q4HydratedKey* cache_key_to_insert, int32_t* out_n_tokens);
+  void rollback_mongrel_kv_phase2(const std::vector<std::pair<void*, size_t>>& written_spans) noexcept;
   void sync_streams_quiescent();
   void trim_kv();
   void reset_state();
@@ -2061,6 +2127,20 @@ class EngineQwen4 {
   std::vector<int32_t> fed_history_;
   std::vector<uint64_t> prefix_hashes_;
   uint64_t prefix_branch_epoch_ = 1;
+
+  // Reusable stream-ordered pinned staging slab + bounded GPU hydrated MongrelKV cache
+  static constexpr size_t kQ4MaxPinnedStageBytes = 96u * 1024u * 1024u;
+  uint8_t* h_mk_stage_ = nullptr;
+  size_t h_mk_stage_cap_ = 0;
+  cudaEvent_t ev_mk_stage_done_ = nullptr;
+  bool mk_stage_busy_ = false;
+  std::list<Q4HydratedEntry> mk_gpu_lru_;
+  std::unordered_map<Q4HydratedKey, std::list<Q4HydratedEntry>::iterator, Q4HydratedKeyHash> mk_gpu_index_;
+  size_t mk_gpu_cache_bytes_ = 0;
+  size_t mk_gpu_cache_max_bytes_ = 256u * 1024u * 1024u;
+  size_t mk_gpu_cache_max_entries_ = 8u;
+  uint64_t mk_gpu_cache_hits_ = 0;
+  uint64_t mk_gpu_cache_misses_ = 0;
 };
 
 }  // namespace yskn_q4

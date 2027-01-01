@@ -662,6 +662,8 @@ def parse_request(
     previous_items: List[dict] = []
     prev_instructions: Optional[str] = None
     if previous_id is not None:
+        if body.get("mongrel_kv") is not None:
+            raise RequestError("mongrel_kv: previous_response_id cannot be combined with mongrel_kv")
         if not isinstance(previous_id, str) or not previous_id:
             raise RequestError("previous_response_id must be a non-empty string")
         prev = store.get_with_history(previous_id)
@@ -697,9 +699,12 @@ def parse_request(
     if raw_kw is not None:
         chat_body["chat_template_kwargs"] = dict(raw_kw)
 
-    for key in ("stop", "thinking_budget"):
+    for key in ("stop", "thinking_budget", "mongrel_kv", "cache_salt", "enable_thinking", "thinking", "reasoning"):
         if key in body:
             chat_body[key] = body[key]
+    if body.get("mongrel_kv") is not None:
+        from . import mongrelkv
+        mongrelkv.validate_no_thinking_fields(body)
 
     reasoning_echo = _apply_reasoning(body, chat_body, cfg)
     params = parse_chat_request(chat_body, cfg, images=images, _limits=limits)

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 #include "engine35.hpp"
 #include "engine_gemma4.hpp"
+#include "core/mongrelkv.hpp"
 #include "specx.hpp"
 #include "gpu_caps.hpp"
 #include <chrono>
@@ -393,4 +394,23 @@ extern "C"  int yskn_nll_layer(yskn_engine* e,const int32_t* ids,int n,float* ou
 }
 extern "C"  int yskn_layer_info(yskn_engine* e,uint64_t* out) {
   YSKN_TRY(if(!e->q)throw std::runtime_error("layer_info needs 27B");e->q->layer_info(out))
+}
+
+extern "C" YSKN_API int yskn_inject_mongrel_kv(yskn_engine* e, const uint8_t* wire_bytes, size_t wire_len,
+                                               int64_t pos_offset, int64_t captured_token_origin,
+                                               int32_t* out_n_tokens, int32_t* out_swa_sparse) {
+  YSKN_TRY(
+    ms_gate(e);
+    if (!e->g4) {
+      throw std::runtime_error("mongrelkv: unsupported architecture (yskn_inject_mongrel_kv supports Gemma 4 MKKV only)");
+    }
+    e->g4->inject_mongrel_kv_wire(wire_bytes, wire_len, pos_offset, captured_token_origin, out_n_tokens, out_swa_sparse);
+  )
+}
+
+extern "C" YSKN_API int yskn_clear_mongrel_kv(yskn_engine* e) {
+  YSKN_TRY(
+    ms_gate(e);
+    if (e->g4) e->g4->clear_mongrel_kv();
+  )
 }

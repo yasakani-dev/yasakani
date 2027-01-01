@@ -109,7 +109,11 @@ YSKN_API int           yskn_set_opt(yskn_engine* e, int key, int value);
 YSKN_API int           yskn_lfrow_table(yskn_engine* e, const uint8_t* tab48);
 YSKN_API int           yskn_lfrow_promote(yskn_engine* e, int src, int dst);
 
-
+/* Opt-in Mindfall MongrelKV sparse global MKKV v1/v2 injection (Gemma 4; fails closed on unsupported architectures). */
+YSKN_API int           yskn_inject_mongrel_kv(yskn_engine* e, const uint8_t* wire_bytes, size_t wire_len,
+                                              int64_t pos_offset, int64_t captured_token_origin,
+                                              int32_t* out_n_tokens, int32_t* out_swa_sparse);
+YSKN_API int           yskn_clear_mongrel_kv(yskn_engine* e);
 
 #ifdef __cplusplus
 }

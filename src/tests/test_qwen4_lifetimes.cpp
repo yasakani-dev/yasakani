@@ -2,9 +2,11 @@
 // Copyright (c) 2026 the YASAKANI authors
 // Host ASan/LSan lifecycle, fault-injection, and ABI v2 test for EngineQwen4 (NO libcudart).
 #include "mock_cuda_runtime.hpp"
+#include "core/mongrelkv.hpp"
 #include "engine_qwen4.hpp"
 #include "q4_logit_readout.hpp"
 #include "yskn_v2_abi.h"
+#include <mongrelkv.h>
 #include <nlohmann/json.hpp>
 
 #include <array>
@@ -134,6 +136,174 @@ void write_model_dir(const std::filesystem::path& dir, bool use_lnord_head) {
   write_ple8((dir / "model.ple8").string());
 }
 
+void write_2layer_qwen4_dir(const std::filesystem::path& dir) {
+  std::filesystem::create_directories(dir);
+  Q4Writer w;
+  w.meta = {
+      {"hidden_size", 2048},
+      {"num_layers", 2},
+      {"vocab_size", 128},
+      {"hc_count", 4},
+      {"hc_lowrank", 256},
+      {"rms_norm_eps", 1e-6},
+      {"rope_theta", 10000000.0},
+      {"ple_layer", -1},
+      {"layer_types", json::array({0, 1})},  // L0 = GDN, L1 = QSA
+  };
+  auto add_bf16 = [&](const std::string& name, int r, int c) {
+    w.add_tensor(name, yskn_q4::DT_BF16, {r, c}, static_cast<size_t>(r) * static_cast<size_t>(c) * 2u);
+  };
+  auto add_f32 = [&](const std::string& name, int n) {
+    w.add_tensor(name, yskn_q4::DT_F32, {n}, static_cast<size_t>(n) * 4u);
+  };
+  auto add_u8 = [&](const std::string& name, int n) {
+    w.add_tensor(name, yskn_q4::DT_U8, {n}, static_cast<size_t>(n));
+  };
+
+  add_bf16("embed", 128, 2048);
+  add_bf16("lm_head", 128, 2048);
+  add_f32("final_hc.norm", 4 * 2048);
+  add_bf16("final_hc.down", 256, 4 * 2048);
+  add_bf16("final_hc.up", 4, 256);
+
+  for (int i = 0; i < 2; ++i) {
+    const std::string p = "L" + std::to_string(i) + ".";
+    add_f32(p + "attn_hc.norm", 16);
+    add_bf16(p + "attn_hc.down", 16, 16);
+    add_bf16(p + "attn_hc.inj", 16, 16);
+    add_bf16(p + "attn_hc.up", 16, 16);
+    add_f32(p + "mlp_hc.norm", 16);
+    add_bf16(p + "mlp_hc.down", 16, 16);
+    add_bf16(p + "mlp_hc.inj", 16, 16);
+    add_bf16(p + "mlp_hc.up", 16, 16);
+    if (i == 0) {
+      add_bf16(p + "gdn.qkvz", 16, 16);
+      add_bf16(p + "gdn.ab", 16, 16);
+      add_bf16(p + "gdn.out", 16, 16);
+      add_f32(p + "gdn.conv1d", 16);
+      add_f32(p + "gdn.A_log", 16);
+      add_f32(p + "gdn.dt_bias", 16);
+      add_f32(p + "gdn.norm", 16);
+    } else {
+      add_bf16(p + "qsa.qkv_idx", 16, 16);
+      add_bf16(p + "qsa.o", 16, 16);
+      add_f32(p + "qsa.q_norm", 16);
+      add_f32(p + "qsa.k_norm", 16);
+      add_f32(p + "qsa.iq_norm", 16);
+      add_f32(p + "qsa.ik_norm", 16);
+    }
+    add_bf16(p + "moe.router", 16, 16);
+    add_bf16(p + "sh.gu", 16, 16);
+    add_bf16(p + "sh.down", 16, 16);
+    add_f32(p + "sh.gate", 16);
+    add_u8(p + "moe.w13", 32);
+    add_u8(p + "moe.w13_sc", 16);
+    add_f32(p + "moe.w13_outer", 4);
+    add_u8(p + "moe.w2", 32);
+    add_u8(p + "moe.w2_sc", 16);
+    add_f32(p + "moe.w2_outer", 4);
+  }
+  w.write((dir / "model.yq4").string());
+  write_ple8((dir / "model.ple8").string());
+}
+
+std::vector<uint8_t> build_q4_mhsp_wire(uint32_t n_pos, int32_t tok_seed) {
+  std::vector<int32_t> tok_hist(n_pos);
+  for (uint32_t i = 0; i < n_pos; ++i) tok_hist[i] = static_cast<int32_t>((tok_seed + i) % 120u);
+  uint8_t psha[32] = {};
+  mk_sha256(reinterpret_cast<const uint8_t*>(tok_hist.data()), tok_hist.size() * sizeof(int32_t), psha);
+
+  mk_hybrid_envelope_t env{};
+  std::memcpy(env.magic, "MHSP", 4u);
+  env.version = MK_HYBRID_VERSION_V1;
+  env.flags = 0u;
+  env.n_pos = n_pos;
+  env.tmax = 64u;
+  env.recurrent_quant = MK_RECURRENT_FP32;
+  std::memset(env.model_fingerprint, 0x11, 32u);
+  std::memset(env.tokenizer_fingerprint, 0x22, 32u);
+  std::memset(env.adapter_fingerprint, 0x33, 32u);
+  std::memcpy(env.prefix_token_sha256, psha, 32u);
+
+  mk_mhsp_header_t hdr{};
+  hdr.hidden = 2048u;
+  hdr.n_layers = 2u;
+  hdr.n_qsa = 1u;
+  hdr.n_gdn = 1u;
+  hdr.n_kv_heads = 2u;
+  hdr.head_dim = 256u;
+  hdr.idx_hd = 128u;
+  hdr.idx_kpool = 4u;
+  hdr.hc = 4u;
+  hdr.ple_index = 0u;
+  hdr.gdn_nk = 16u;
+  hdr.gdn_nv = 32u;
+  hdr.gdn_dk = 128u;
+  hdr.gdn_dv = 128u;
+  hdr.gdn_dconv = 4u;
+  hdr.ple_conv_k = 4u;
+  hdr.ple_ngram = 3u;  // (4 - 1) * 3 = 9
+  hdr.vocab = 128u;
+  hdr.kv_type = MK_HYBRID_KV_F16;
+  hdr.has_mtp = 0u;
+  hdr.enable_thinking = 0u;
+  hdr.reserved = 0u;
+
+  std::vector<float> gdn_conv(3u * 8192u, 0.125f);
+  std::vector<float> gdn_state(32u * 128u * 128u, 0.0625f);
+  const size_t kv_bytes = static_cast<size_t>(n_pos) * 2u * 256u * 2u;
+  std::vector<uint8_t> kv_f16(kv_bytes, 0u);  // finite +0.0 FP16
+  std::vector<float> idx_ring(64u * 128u, 0.25f);
+  const uint32_t n_pool = n_pos / 4u;
+  std::vector<float> idx_pooled(static_cast<size_t>(n_pool) * 128u, 0.5f);
+  std::vector<float> ple_conv(9u * 8192u, 0.0f);
+  std::vector<float> last_h(4u * 2048u, 0.0f);
+
+  mk_mhsp_layer_t layers[2]{};
+  layers[0].row.layer_id = 0u;
+  layers[0].row.layer_type = MK_MHSP_LAYER_TYPE_GDN;
+  layers[0].row.presence = MK_MHSP_PRESENCE_CONV | MK_MHSP_PRESENCE_GDN;
+  layers[0].row.pool_stride = 4u;
+  layers[0].row.n_pool = n_pool;
+  layers[0].gdn_conv_state = gdn_conv.data();
+  layers[0].gdn_conv_len = gdn_conv.size();
+  layers[0].gdn_state = gdn_state.data();
+  layers[0].gdn_state_len = gdn_state.size();
+
+  layers[1].row.layer_id = 1u;
+  layers[1].row.layer_type = MK_MHSP_LAYER_TYPE_QSA;
+  layers[1].row.presence = MK_MHSP_PRESENCE_KV | MK_MHSP_PRESENCE_INDEXER;
+  layers[1].row.pool_stride = 4u;
+  layers[1].row.n_pool = n_pool;
+  layers[1].k_bytes = kv_f16.data();
+  layers[1].v_bytes = kv_f16.data();
+  layers[1].kv_bytes_len = kv_f16.size();
+  layers[1].indexer_ring = idx_ring.data();
+  layers[1].indexer_ring_len = idx_ring.size();
+  layers[1].indexer_pooled_keys = idx_pooled.data();
+  layers[1].indexer_pooled_len = idx_pooled.size();
+
+  mk_mhsp_page_t page{};
+  page.envelope = env;
+  page.header = hdr;
+  page.layers = layers;
+  page.n_layer_rows = 2u;
+  page.ple_conv = ple_conv.data();
+  page.ple_conv_len = ple_conv.size();
+  page.tok_hist = tok_hist.data();
+  page.tok_hist_len = tok_hist.size();
+  page.last_h_nextn = last_h.data();
+  page.last_h_nextn_len = last_h.size();
+
+  uint8_t* raw = nullptr;
+  size_t raw_len = 0u;
+  const mk_status_t st = mk_mhsp_encode(&page, MK_RECURRENT_FP32, &raw, &raw_len);
+  require(st == MK_OK && raw != nullptr && raw_len > 0u, "mk_mhsp_encode failed for Qwen4 test fixture");
+  std::vector<uint8_t> out(raw, raw + raw_len);
+  mk_free(raw);
+  return out;
+}
+
 bool try_open(const std::string& yq4, const std::string& ple, int ple_mode,
               std::unique_ptr<yskn_q4::EngineQwen4>& out) {
   try {
@@ -239,6 +409,69 @@ void test_graphs_and_v2_abi(const std::filesystem::path& dir) {
   yskn_v2_close(h);
   reset();
   std::puts("Qwen4: graph capture faults, 2-phase verify/commit, and v2 C ABI passed");
+}
+
+void test_mongrelkv_cache_and_f2_rollback(const std::filesystem::path& dir2) {
+  const std::string yq4 = (dir2 / "model.yq4").string();
+  const std::string ple = (dir2 / "model.ple8").string();
+
+  reset();
+  auto eng = std::make_unique<yskn_q4::EngineQwen4>(yq4, ple, 64, true, "", 3);
+  const auto mhsp_a = build_q4_mhsp_wire(/*n_pos=*/8u, /*tok_seed=*/1);
+  const auto mhsp_b = build_q4_mhsp_wire(/*n_pos=*/8u, /*tok_seed=*/9);
+
+  // 1. First MHSP wire injection (miss -> pinned staging H2D + GPU cache store, ZERO cudaDeviceSynchronize).
+  yskn_mock_cuda::clear_transfer_stats();
+  yskn_mock_cuda::record_ops = true;
+  int32_t n1 = 0;
+  eng->inject_mongrel_kv_wire(mhsp_a.data(), mhsp_a.size(), 0, 0, &n1);
+  require(n1 == 8 && eng->position() == 8, "Qwen4 MHSP injection #1 failed");
+  require(yskn_mock_cuda::device_sync_count == 0, "Qwen4 MHSP injection must NOT call cudaDeviceSynchronize");
+  const int phase2_copies = yskn_mock_cuda::memcpy_async_count;
+  require(phase2_copies >= 4, "expected multiple Phase-2 cudaMemcpyAsync calls in Qwen4 MHSP");
+
+  // 2. Second identical MHSP wire injection hits GPU hydrated cache: ZERO H2D, pure D2D, ZERO device sync!
+  eng->reset();
+  yskn_mock_cuda::clear_transfer_stats();
+  int32_t n2 = 0;
+  eng->inject_mongrel_kv_wire(mhsp_a.data(), mhsp_a.size(), 0, 0, &n2);
+  require(n2 == 8 && eng->position() == 8, "Qwen4 MHSP cached injection #2 failed");
+  require(yskn_mock_cuda::device_sync_count == 0, "Qwen4 cached MHSP injection must NOT call cudaDeviceSynchronize");
+  require(yskn_mock_cuda::h2d_memcpy_count == 0 && yskn_mock_cuda::d2d_memcpy_count > 0,
+          "Qwen4 GPU hydrated cache hit must use pure D2D copies with zero H2D");
+
+  // 3. F2 Mid-injection rollback sweep across Phase-2 cudaMemcpyAsync failures on uncached mhsp_b.
+  for (int fail_step = 1; fail_step <= phase2_copies; ++fail_step) {
+    eng->reset();
+    yskn_mock_cuda::clear_transfer_stats();
+    yskn_mock_cuda::fail_memcpy_async_at = fail_step;
+    bool threw = false;
+    try {
+      int32_t n_fail = 0;
+      eng->inject_mongrel_kv_wire(mhsp_b.data(), mhsp_b.size(), 0, 0, &n_fail);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    yskn_mock_cuda::fail_memcpy_async_at = 0;
+    require(threw, "Qwen4 F2 fault injection step did not throw");
+    require(eng->position() == 0, "Qwen4 F2 rollback must reset position to 0");
+    if (fail_step > 1) {
+      require(yskn_mock_cuda::memset_async_count > 0 && yskn_mock_cuda::memset_async_bytes > 0,
+              "Qwen4 F2 rollback must scrub previously written GPU spans with cudaMemsetAsync");
+    }
+  }
+
+  // Subsequent healthy injection succeeds cleanly and teardown leaks zero GPU/pinned resources.
+  yskn_mock_cuda::clear_transfer_stats();
+  int32_t n_ok = 0;
+  eng->inject_mongrel_kv_wire(mhsp_b.data(), mhsp_b.size(), 0, 0, &n_ok);
+  require(n_ok == 8 && eng->position() == 8, "Qwen4 healthy injection after F2 rollback failed");
+
+  yskn_mock_cuda::record_ops = false;
+  watch_teardown();
+  eng.reset();
+  reset();
+  std::puts("Qwen4: MHSP GPU hydrated cache hit, zero device sync, and F2 mid-injection rollback/scrub passed");
 }
 
 }  // namespace
@@ -388,12 +621,15 @@ int main() {
   const auto fixture_dir = yskn_mock_cuda::make_temp_dir("qwen4-fixtures");
   const auto dir_bf16 = fixture_dir / "q4_bf16";
   const auto dir_lno = fixture_dir / "q4_lnord";
+  const auto dir_2l = fixture_dir / "q4_2layer";
   write_model_dir(dir_bf16, /*use_lnord_head=*/false);
   write_model_dir(dir_lno, /*use_lnord_head=*/true);
+  write_2layer_qwen4_dir(dir_2l);
 
   test_open_and_faults(dir_bf16);
   test_open_and_faults(dir_lno);
   test_graphs_and_v2_abi(dir_bf16);
+  test_mongrelkv_cache_and_f2_rollback(dir_2l);
 
   std::filesystem::current_path(build_dir);
   std::filesystem::remove_all(fixture_dir);

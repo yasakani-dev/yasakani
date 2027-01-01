@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace yskn_mock_cuda {
 
@@ -55,6 +57,47 @@ inline int max_smem_optin = 101376;
 inline int can_map_host_override = -1;  // -1 = auto (!fail_acquisition)
 inline cudaStream_t launch_stream = nullptr;
 inline ErrorCallback error_cb = nullptr;
+
+// Opt-in fault injection & transfer telemetry hooks (reset cleanly in reset()).
+struct MemsetRecord {
+  void* dst = nullptr;
+  int value = 0;
+  size_t bytes = 0;
+};
+struct MemcpyRecord {
+  void* dst = nullptr;
+  const void* src = nullptr;
+  size_t bytes = 0;
+  cudaMemcpyKind kind = cudaMemcpyDefault;
+  std::array<uint8_t, 16> small_h2d{};
+};
+inline int fail_memcpy_async_at = 0;
+inline int memcpy_async_count = 0;
+inline int h2d_memcpy_count = 0;
+inline size_t h2d_memcpy_bytes = 0;
+inline int d2d_memcpy_count = 0;
+inline size_t d2d_memcpy_bytes = 0;
+inline int memset_async_count = 0;
+inline size_t memset_async_bytes = 0;
+inline int device_sync_count = 0;
+inline bool record_ops = false;
+inline std::vector<MemsetRecord> recorded_memsets;
+inline std::vector<MemcpyRecord> recorded_memcpys;
+
+inline void clear_transfer_stats() {
+  std::lock_guard<std::mutex> lk(mu);
+  fail_memcpy_async_at = 0;
+  memcpy_async_count = 0;
+  h2d_memcpy_count = 0;
+  h2d_memcpy_bytes = 0;
+  d2d_memcpy_count = 0;
+  d2d_memcpy_bytes = 0;
+  memset_async_count = 0;
+  memset_async_bytes = 0;
+  device_sync_count = 0;
+  recorded_memsets.clear();
+  recorded_memcpys.clear();
+}
 
 inline void require(bool ok, const char* message) {
   if (!ok) {
@@ -163,6 +206,18 @@ inline void reset(int fail_at = 0, bool fail_dev = false) {
   draining = false;
   fault = Fault::none;
   fail_set_device = false;
+  fail_memcpy_async_at = 0;
+  memcpy_async_count = 0;
+  h2d_memcpy_count = 0;
+  h2d_memcpy_bytes = 0;
+  d2d_memcpy_count = 0;
+  d2d_memcpy_bytes = 0;
+  memset_async_count = 0;
+  memset_async_bytes = 0;
+  device_sync_count = 0;
+  record_ops = false;
+  recorded_memsets.clear();
+  recorded_memcpys.clear();
 }
 
 inline void set_env(const char* name, const char* value) {
@@ -259,7 +314,11 @@ cudaError_t cudaDeviceCanAccessPeer(int* access, int, int) {
   return cudaSuccess;
 }
 cudaError_t cudaDeviceEnablePeerAccess(int, unsigned) { return cudaSuccess; }
-cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
+cudaError_t cudaDeviceSynchronize() {
+  std::lock_guard<std::mutex> lk(yskn_mock_cuda::mu);
+  ++yskn_mock_cuda::device_sync_count;
+  return cudaSuccess;
+}
 cudaError_t cudaDeviceGetStreamPriorityRange(int* low, int* high) {
   if (low) *low = 0;
   if (high) *high = 0;
@@ -316,9 +375,39 @@ cudaError_t cudaFreeHost(void* ptr) {
   return ptr ? yskn_mock_cuda::destroy(ptr, yskn_mock_cuda::Kind::pinned) : cudaSuccess;
 }
 cudaError_t cudaMemset(void*, int, size_t) { return cudaSuccess; }
-cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
+cudaError_t cudaMemsetAsync(void* dst, int value, size_t bytes, cudaStream_t) {
+  std::lock_guard<std::mutex> lk(yskn_mock_cuda::mu);
+  ++yskn_mock_cuda::memset_async_count;
+  yskn_mock_cuda::memset_async_bytes += bytes;
+  if (yskn_mock_cuda::record_ops) {
+    yskn_mock_cuda::recorded_memsets.push_back(yskn_mock_cuda::MemsetRecord{dst, value, bytes});
+  }
+  return cudaSuccess;
+}
 cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
-cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t) { return cudaSuccess; }
+cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t) {
+  std::lock_guard<std::mutex> lk(yskn_mock_cuda::mu);
+  ++yskn_mock_cuda::memcpy_async_count;
+  if (yskn_mock_cuda::fail_memcpy_async_at > 0 &&
+      yskn_mock_cuda::memcpy_async_count == yskn_mock_cuda::fail_memcpy_async_at) {
+    return cudaErrorInvalidValue;
+  }
+  if (kind == cudaMemcpyHostToDevice) {
+    ++yskn_mock_cuda::h2d_memcpy_count;
+    yskn_mock_cuda::h2d_memcpy_bytes += bytes;
+  } else if (kind == cudaMemcpyDeviceToDevice) {
+    ++yskn_mock_cuda::d2d_memcpy_count;
+    yskn_mock_cuda::d2d_memcpy_bytes += bytes;
+  }
+  if (yskn_mock_cuda::record_ops) {
+    yskn_mock_cuda::MemcpyRecord rec{dst, src, bytes, kind, {}};
+    if (kind == cudaMemcpyHostToDevice && src != nullptr && bytes > 0u && bytes <= rec.small_h2d.size()) {
+      std::memcpy(rec.small_h2d.data(), src, bytes);
+    }
+    yskn_mock_cuda::recorded_memcpys.push_back(rec);
+  }
+  return cudaSuccess;
+}
 cudaError_t cudaMemcpy2DAsync(
     void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t) {
   return cudaSuccess;

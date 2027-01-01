@@ -83,6 +83,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+include("${CMAKE_SOURCE_DIR}/cmake/mongrelkv.cmake")
 
 if(NOT YSKN_HIP AND NOT YSKN_INK2_HOST_ONLY AND NOT _yskn_sanitizer_only)
   set(CMAKE_CUDA_STANDARD 17)
@@ -139,6 +140,7 @@ set(YSKN_HOST_SRCS
 add_library(yskn SHARED ${YSKN_GPU_SRCS} ${YSKN_HOST_SRCS})
 target_include_directories(yskn PRIVATE src include third_party)
 target_compile_definitions(yskn PRIVATE YSKN_BUILD KVX_ROTG4=1 NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(yskn PRIVATE mongrelkv_core)
 
 if(YSKN_HIP)
   target_include_directories(yskn BEFORE PRIVATE src/hip/compat)
@@ -194,6 +196,15 @@ else()
   # build/bin/libyskn.so is one of the places the Python package looks, so --dll is not needed.
   set_target_properties(yskn PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
   target_link_libraries(yskn PRIVATE CUDA::cudart)
+
+  add_executable(test_mongrelkv_gpu EXCLUDE_FROM_ALL
+    src/tests/test_mongrelkv_gpu.cu
+    src/gemma4_kernels.cu
+  )
+  target_include_directories(test_mongrelkv_gpu PRIVATE src include third_party)
+  target_compile_definitions(test_mongrelkv_gpu PRIVATE KVX_ROTG4=1 NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(test_mongrelkv_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3;--fmad=false>)
+  target_link_libraries(test_mongrelkv_gpu PRIVATE mongrelkv_core CUDA::cudart)
 endif()
 
 # Qwen4-35B-A3B MoE engine library (`yskn_qwen4.dll` / `libyskn_qwen4.so`) + native Vision Tower (`q4_vision.cu`).
@@ -254,6 +265,7 @@ if(YSKN_WITH_QWEN4)
   endif()
 
   add_library(q4_core OBJECT ${YSKN_Q4_CORE_SRCS})
+  target_link_libraries(q4_core PRIVATE mongrelkv_core)
   set_target_properties(q4_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_include_directories(q4_core PUBLIC src/qwen4 include third_party)
   target_compile_definitions(q4_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
@@ -396,6 +408,7 @@ if(YSKN_WITH_QWEN4)
   )
   target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD YSKN_V2_BUILD YSKN_V2_EXTERNAL_ONLY NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
   target_include_directories(yskn_qwen4 PRIVATE src/qwen4 src include third_party)
+  target_link_libraries(yskn_qwen4 PRIVATE mongrelkv_core)
   set_target_properties(yskn_qwen4 PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
@@ -653,7 +666,7 @@ if(YSKN_BUILD_SANITIZER_TESTS)
   include(CTest)
   enable_testing()
   find_path(_YSKN_MOCK_CUDA_INC cuda_runtime.h
-    HINTS /usr/local/cuda/include /usr/local/cuda-13/include /usr/local/cuda-12/include /usr/include)
+    HINTS /usr/local/cuda/include /usr/local/cuda-13/include /usr/local/cuda-12/include /opt/cuda/include /usr/include)
   if(NOT _YSKN_MOCK_CUDA_INC AND DEFINED CUDAToolkit_INCLUDE_DIRS)
     set(_YSKN_MOCK_CUDA_INC ${CUDAToolkit_INCLUDE_DIRS})
   endif()
@@ -665,6 +678,7 @@ if(YSKN_BUILD_SANITIZER_TESTS)
     add_executable(${target} ${ARGN})
     target_include_directories(${target} PRIVATE src src/qwen4 src/inkling2 src/tests include third_party "${_YSKN_MOCK_CUDA_INC}")
     target_compile_definitions(${target} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS KVX_ROTG4=1)
+    target_link_libraries(${target} PRIVATE mongrelkv_core)
     if(MSVC)
       target_compile_options(${target} PRIVATE /utf-8 /EHsc /O1 /Zi /fsanitize=address)
     else()
@@ -713,4 +727,8 @@ if(YSKN_BUILD_SANITIZER_TESTS)
     src/v2/v2_capi.cpp
   )
   target_compile_definitions(test_ink2_lifetimes PRIVATE YSKN_V2_BUILD YSKN_V2_EXTERNAL_ONLY YSKN_V2_NO_CUDA)
+
+  _yskn_add_sanitizer_test(test_mongrelkv_core
+    src/tests/test_mongrelkv_core.cpp
+  )
 endif()
